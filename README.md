@@ -57,7 +57,7 @@ The API base URL is then `https://ai.example.com/v1`.
 
 ## Initial setup
 
-1. **Backends → Add:** register a backend ID, upstream URL (ending in `/v1`), and type (**OpenAI-compatible / Irodori-TTS / Kokoro-TTS**).
+1. **Backends → Add:** register a backend ID and upstream URL (ending in `/v1`). All compatible backends are configured in the same way.
 2. **Models:** discover or manually add models, then configure public model IDs and supported endpoints. Irodori and Kokoro models remain visible in this tab.
 3. **API Keys → Add:** for an Integration Key, choose allowed models and functions. For a Passthrough Key, choose one registered backend.
 4. **Copy the key on issuance:** only a hash is saved, so the full secret cannot be displayed later.

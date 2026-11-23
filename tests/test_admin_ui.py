@@ -41,7 +41,7 @@ def test_ui_uses_list_and_edit_separation():
     assert "function editKey(k,card)" in page
     assert "公開モデルID" in page
     assert "E('model-search').oninput=render" in page
-    assert "appendEditorRow(backendBody,tr,6" in page
+    assert "appendEditorRow(backendBody,tr,5" in page
     assert "appendEditorRow(modelBody,tr,5" in page
     assert "appendEditorRow(keyBody,tr,6" in page
     assert "className='compact-table'" in page
@@ -103,7 +103,7 @@ def test_standard_key_and_usage_labels():
 def test_management_identifiers_are_labeled_by_role():
     page = HTML.read_text(encoding="utf-8")
     assert '<label>バックエンドID<input id="backend-id"' in page
-    assert "makeTable(E('backend-list'),['バックエンドID','種別'" in page
+    assert "makeTable(E('backend-list'),['バックエンドID','API URL'" in page
     assert '<label>キー名<input id="key-name"' in page
     assert "makeTable(E('key-list'),['キー名','有効期限'" in page
     assert "'キーID: '+k.id" in page

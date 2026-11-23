@@ -565,9 +565,6 @@ def create_app(config_path: str | None = None) -> FastAPI:
             url=validate_url(data["url"])
         except (ValueError,KeyError) as exc:
             raise HTTPException(400,str(exc))
-        kind=data.get("kind", "openai")
-        if kind not in {"openai", "irodori", "kokoro"}:
-            raise HTTPException(400, "Invalid backend kind")
         direct_key=data.get("api_key", "")
         clear_key = data.get("clear_api_key", False)
         if not isinstance(direct_key,str) or len(direct_key)>4096 or not isinstance(clear_key,bool):
@@ -576,6 +573,10 @@ def create_app(config_path: str | None = None) -> FastAPI:
             raise HTTPException(400, "Cannot replace and clear the backend key together")
         with store.db() as db:
             current=db.execute("SELECT kind,url,api_key FROM backends WHERE id=?",(bid,)).fetchone()
+            # Type is no longer exposed in the UI; retain legacy values on edit.
+            kind=data.get("kind", current["kind"] if current else "openai")
+            if kind not in {"openai", "irodori", "kokoro"}:
+                raise HTTPException(400, "Invalid backend kind")
             if current and current['url'] != url and current['api_key'] and not clear_key and not direct_key:
                 raise HTTPException(409, "When changing the backend URL, replace or clear its saved API key")
             discover_enabled=int(bool(data.get("discover",True)))

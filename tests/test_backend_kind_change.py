@@ -53,3 +53,12 @@ async def test_kind_switch_keeps_models_and_dedicated_key_rules(tmp_path,monkeyp
             assert r.status_code==200 and 'key' not in r.json()
             fresh=(await c.post('/admin/api/keys',headers=hdr,json={'name':'fresh-dedicated','backend_id':'tts'})).json()['key']
             assert fresh != dedicated
+
+
+def test_backend_type_is_absent_from_admin_ui():
+    from pathlib import Path
+    html = (Path(__file__).resolve().parents[1] / "admin.html").read_text(encoding="utf-8")
+    assert 'id="backend-kind"' not in html
+    assert "kind:kind.value" not in html
+    assert "E('backend-kind')" not in html
+    assert "['バックエンドID','API URL','状態'" in html
