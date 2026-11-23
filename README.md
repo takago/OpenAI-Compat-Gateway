@@ -1,35 +1,39 @@
 # OpenAI-Compat-Gateway
 
-A self-hosted gateway for OpenAI-compatible APIs, Irodori-TTS-Server, and Kokoro-FastAPI. Register backends, publish models, and issue API keys from a web dashboard.
+**OpenAI-Compat-Gateway is a lightweight, self-hosted API access-management gateway for OpenAI-compatible APIs and their provider-specific extensions.** It combines multiple AI servers behind one URL while controlling client access through API keys.
+
+It supports two complementary modes: **Integration** consolidates standard OpenAI endpoints across backends by model ID; **Passthrough** securely routes `/v1/` HTTP requests to one selected backend without requiring the gateway to recognize its custom endpoints. This architecture works with vLLM, SGLang, Irodori-TTS-Server, Kokoro-FastAPI, and other compatible backends. Backends, published models, API keys, and usage statistics are managed from a web dashboard.
 
 [日本語版 README](README.ja.md)
 
 Developed by TAKAGO LAB, Kanazawa Institute of Technology. Not an official OpenAI product.
 
-## API keys and endpoints
+## Two access modes: Integration and Passthrough
 
-The gateway supports **Standard Keys** and **Extended Keys**.
+The gateway offers two independent access modes: **Integration Keys** for model-based consolidation of standard OpenAI APIs, and **Passthrough Keys** for transparent access to one selected backend.
 
-| | Standard Key | Extended Key |
+| | Integration Key | Passthrough Key |
 |---|---|---|
 | Routing | By published `model` ID | To one selected backend |
 | OpenAI-standard endpoints | Allowed models and endpoint permissions | Available if supported by the selected backend |
-| **Extended endpoints** | **Not accessible** | **Accessible**, when the upstream supports them |
-| Issued from | API Keys → Add → Standard Key | API Keys → Add → Extended Key |
+| **Custom endpoints** | **Not accessible** | **Accessible**, when the upstream supports them |
+| Issued from | API Keys → Add → Integration Key | API Keys → Add → Passthrough Key |
 
-**An Extended Key grants access to the selected backend's extended API endpoints, in addition to its supported standard endpoints.** For example, `GET /v1/audio/voices` is an extended endpoint provided by Irodori-TTS and Kokoro-FastAPI, rather than part of the standard speech-generation API.
+**A Passthrough Key forwards any `/v1/` HTTP path to its assigned backend without inspecting or translating endpoint names or model identifiers.** For example, `GET /v1/audio/voices` is a custom endpoint implemented by Irodori-TTS and Kokoro-FastAPI. Newly added or renamed backend endpoints require no gateway changes, but clients must use the new upstream path.
 
 ```text
 Same gateway URL (/v1/...)
- ├─ Standard Key → route by published model ID → OpenAI-standard APIs
+ ├─ Integration Key → route by published model ID → OpenAI-standard APIs
  │                                          e.g. POST /v1/audio/speech
- └─ Extended Key → route to its assigned backend → extended APIs
+ └─ Passthrough Key → route to its assigned backend → all /v1/ HTTP APIs
                                                e.g. GET /v1/audio/voices
                                                e.g. POST /v1/audio/voices (Irodori)
                                                e.g. POST /v1/audio/voices/combine (supported Kokoro)
 ```
 
-Each Extended Key is linked to exactly **one backend**. Registering two Irodori servers allows you to issue a separate Extended Key for each. Endpoint availability depends on the actual upstream server version.
+Each Passthrough Key is linked to exactly **one registered backend**, regardless of backend type. Multiple keys may target the same backend, or separate keys may target different servers. The gateway controls **which backend** a key may access; it does **not** implement per-endpoint permission rules for Passthrough Keys. Endpoint availability depends on the actual upstream server version.
+
+**Why this matters:** A new or changed `/v1/` endpoint in vLLM, SGLang, Irodori, or Kokoro can be used without updating gateway routing tables. Only the client request path and payload need to match the backend's API. Passthrough is not a compatibility translator: it does not make unsupported endpoints work on a backend.
 
 ## Installation
 
@@ -55,10 +59,10 @@ The API base URL is then `https://ai.example.com/v1`.
 
 1. **Backends → Add:** register a backend ID, upstream URL (ending in `/v1`), and type (**OpenAI-compatible / Irodori-TTS / Kokoro-TTS**).
 2. **Models:** discover or manually add models, then configure public model IDs and supported endpoints. Irodori and Kokoro models remain visible in this tab.
-3. **API Keys → Add:** for a Standard Key, choose allowed models and functions. For an Extended Key, choose one registered backend.
+3. **API Keys → Add:** for an Integration Key, choose allowed models and functions. For a Passthrough Key, choose one registered backend.
 4. **Copy the key on issuance:** only a hash is saved, so the full secret cannot be displayed later.
 
-Lime-colored extended endpoint badges are **potential capabilities inferred from the backend type**, not live confirmation. Check which APIs your installed upstream actually implements.
+The Backends and Models tabs display only standard endpoints used for integration. Custom endpoints are not enumerated. In the API Keys tab, a lime-colored **Passthrough** badge identifies keys that forward all permitted `/v1/` paths to a single backend.
 
 If the upstream requires authentication, configure its credential in backend settings. Upstream credentials are separate from client-facing gateway API keys.
 
@@ -66,15 +70,17 @@ If the upstream requires authentication, configure its credential in backend set
 
 The **API Keys** tab manages names, expiration dates, enabled status, permissions, rotation, and deletion. The *key name* is an administrative label, *key ID* is an internal numeric identifier, and *API key* is the secret issued to clients.
 
-The **Usage** tab shows request counts and response-start latency for both Standard and Extended Keys.
+Issuing a Passthrough Key is sufficient to allow passthrough to that backend; no additional backend ON/OFF switch is required. Disable or delete the key to revoke access. Changing the backend display type does not revoke issued keys.
+
+The **Usage** tab shows request counts and response-start latency for both Integration and Passthrough Keys.
 
 ## API examples
 
-The URLs and environment-variable names below are examples. Replace them with your gateway URL and actual keys.
+The URLs, model names, and environment-variable names below are examples. Replace them with your gateway URL, deployed upstream models, and actual keys.
 
-### Standard Key: speech generation
+### Integration Key: speech generation
 
-For a published Irodori model named `irodori-tts`, standard OpenAI speech generation works with a Standard Key, provided the model and endpoint are allowed:
+For a published Irodori model named `irodori-tts`, standard OpenAI speech generation works with an Integration Key, provided the model and endpoint are allowed:
 
 ```bash
 curl https://ai.example.com/v1/audio/speech \
@@ -84,29 +90,42 @@ curl https://ai.example.com/v1/audio/speech \
   --output speech.wav
 ```
 
-Standard Keys can also call configured chat, image, and other OpenAI-standard endpoints.
+Integration Keys can also call configured chat, image, and other OpenAI-standard endpoints.
 
-### Extended Key: Irodori voice listing and management
+### Passthrough Key: Irodori voice listing and management
 
-An Extended Key issued for an Irodori-TTS backend accesses that server's extended endpoints:
+A Passthrough Key issued for an Irodori-TTS backend accesses that server's custom endpoints:
 
 ```bash
 curl https://ai.example.com/v1/audio/voices \
   -H "Authorization: Bearer $IRODORI_KEY"
 ```
 
-Voice uploads, reads, updates, and deletions follow the Irodori-TTS-Server API. The same Extended Key can also call `POST /v1/audio/speech`.
+Voice uploads, reads, updates, and deletions follow the Irodori-TTS-Server API. The same Passthrough Key can also call `POST /v1/audio/speech`.
 
-### Extended Key: Kokoro voice listing
+### Passthrough Key: vLLM reranking
 
-An Extended Key for a Kokoro-TTS backend can retrieve its voices:
+When a vLLM server is configured with a compatible reranker model and supports `/v1/rerank`, a Passthrough Key assigned to that vLLM backend can forward the request without gateway-side endpoint registration or model-name rewriting:
+
+```bash
+curl https://ai.example.com/v1/rerank \
+  -H "Authorization: Bearer $VLLM_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"your-upstream-reranker-model","query":"What is an API gateway?","documents":["An API gateway routes requests.","The weather is sunny."]}'
+```
+
+Replace the example model with the actual model served by vLLM. This endpoint depends on the deployed vLLM version and reranker configuration; see the [vLLM serving documentation](https://docs.vllm.ai/en/latest/serving/openai_compatible_server/).
+
+### Passthrough Key: Kokoro voice listing
+
+A Passthrough Key for a Kokoro-TTS backend can retrieve its voices:
 
 ```bash
 curl https://ai.example.com/v1/audio/voices \
   -H "Authorization: Bearer $KOKORO_KEY"
 ```
 
-If supported by the installed Kokoro-FastAPI, extended endpoints such as `POST /v1/audio/voices/combine` are also forwarded.
+If supported by the installed Kokoro-FastAPI, custom endpoints such as `POST /v1/audio/voices/combine` are also forwarded.
 
 ## Upgrade and operations
 
@@ -121,7 +140,7 @@ sudo journalctl -u openai-compat-gateway -f
 
 ### Security notes
 
-- **An Extended Key grants broad access to the assigned backend's `/v1/` API**, including mutating operations such as voice deletion. Give these keys only to trusted clients.
+- **A Passthrough Key grants broad access to the assigned backend's `/v1/` API**, including mutating operations such as voice deletion or backend-specific administration APIs exposed under `/v1/`. The gateway does not selectively authorize individual passthrough endpoints. Give these keys only to trusted clients.
 - HTTP APIs under `/v1/` are supported; WebSockets are not.
 - Request bodies are limited to 256 MiB by default; responses support streaming.
 - Protect the admin dashboard with HTTPS and access restrictions. Upstream credentials are stored in SQLite without encryption at rest.

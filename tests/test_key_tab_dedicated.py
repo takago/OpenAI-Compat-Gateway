@@ -46,7 +46,7 @@ async def test_key_tab_flow_and_expiration(tmp_path, monkeypatch):
             assert (await c.post('/admin/api/keys',headers=admin,json={'name':'invalid','backend_id':'absent'})).status_code==400
             assert (await c.post('/admin/api/backends',headers=admin,json={'id':'one','kind':'openai','url':'http://one.example/v1'})).status_code==200
             state=(await c.get('/admin/api/state')).json()
-            assert all(x['backend_id']!='one' for x in state['keys'])
+            assert any(x['backend_id']=='one' for x in state['keys'])
             assert (await c.get('/v1/audio/voices',headers={'Authorization':'Bearer '+keys['two']})).status_code==200
 
 

@@ -371,7 +371,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
         await refresh_all()
         return {"object":"list","data":public_models(request.state.key)}
 
-    @app.api_route("/v1/{path:path}",methods=["GET","POST","PUT","DELETE"])
+    @app.api_route("/v1/{path:path}",methods=["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"])
     async def proxy(path: str, request: Request):
         start=time.monotonic()
         key=request.state.key
@@ -576,7 +576,6 @@ def create_app(config_path: str | None = None) -> FastAPI:
             raise HTTPException(400, "Cannot replace and clear the backend key together")
         with store.db() as db:
             current=db.execute("SELECT kind,url,api_key FROM backends WHERE id=?",(bid,)).fetchone()
-            old_kind=current["kind"] if current is not None else None
             if current and current['url'] != url and current['api_key'] and not clear_key and not direct_key:
                 raise HTTPException(409, "When changing the backend URL, replace or clear its saved API key")
             discover_enabled=int(bool(data.get("discover",True)))
@@ -587,11 +586,8 @@ def create_app(config_path: str | None = None) -> FastAPI:
                 api_key=CASE WHEN ? THEN NULL WHEN excluded.api_key='' THEN backends.api_key ELSE excluded.api_key END,
                 kind=excluded.kind,dedicated_key_hash=NULL""",
                 (bid,url,json.dumps([]),None,int(bool(data.get("enabled",True))),discover_enabled,direct_key,kind,int(clear_key)))
-            # Switching back to OpenAI revokes dedicated credentials. Switching
-            # between dedicated types leaves their independently issued keys intact.
-            if kind == "openai" and old_kind in {"irodori", "kokoro"}:
-                db.execute("DELETE FROM api_keys WHERE backend_id=?", (bid,))
-            # Model rows are retained for later return to OpenAI mode.
+            # Passthrough keys are tied to backend IDs, not backend types.
+            # Editing the display type must never revoke an issued key.
         cached.pop(bid,None)
         result = await refresh_one(next(b for b in store.backends() if b["id"] == bid), True)
         return {"ok":True,"discovery":result}
@@ -744,9 +740,9 @@ def create_app(config_path: str | None = None) -> FastAPI:
             if not isinstance(backend_id,str):
                 raise HTTPException(400,"Invalid backend id")
             with store.db() as db:
-                backend=db.execute("SELECT kind FROM backends WHERE id=?",(backend_id,)).fetchone()
-            if backend is None or backend["kind"] not in {"irodori","kokoro"}:
-                raise HTTPException(400,"Select an Irodori-TTS or Kokoro-TTS backend")
+                backend=db.execute("SELECT id FROM backends WHERE id=?",(backend_id,)).fetchone()
+            if backend is None:
+                raise HTTPException(400,"Select an existing backend")
             caps,models=[],[]
         else:
             caps=data.get("capabilities",[])
@@ -796,7 +792,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
             if row is None:
                 raise HTTPException(404,"Unknown key")
             if row["backend_id"] is not None and (caps is not None or models is not None):
-                raise HTTPException(400,"Dedicated key permissions are fixed to the backend")
+                raise HTTPException(400,"Passthrough key permissions are fixed to the backend")
             expires_at = parse_expiration(data["expires_at"]) if "expires_at" in data else row["expires_at"]
             db.execute("UPDATE api_keys SET enabled=?,capabilities=?,models=?,expires_at=? WHERE id=?",(int(bool(data.get("enabled",row["enabled"]))),json.dumps(normalize(caps) if caps is not None else json.loads(row["capabilities"])),json.dumps(models if models is not None else json.loads(row["models"])),expires_at,key_id))
         return {"ok":True}

@@ -47,7 +47,7 @@ async def test_kind_switch_keeps_models_and_dedicated_key_rules(tmp_path,monkeyp
             assert (await c.post('/v1/audio/speech',headers={'Authorization':'Bearer '+regular},json=speech)).status_code==200
             r=await c.post('/admin/api/backends',headers=hdr,json=body('openai'))
             assert r.status_code==200 and 'key' not in r.json()
-            assert (await c.get('/v1/audio/voices',headers={'Authorization':'Bearer '+dedicated})).status_code==401
+            assert (await c.get('/v1/audio/voices',headers={'Authorization':'Bearer '+dedicated})).status_code==200
             assert (await c.post('/v1/audio/speech',headers={'Authorization':'Bearer '+regular},json=speech)).status_code==200
             r=await c.post('/admin/api/backends',headers=hdr,json=body('irodori'))
             assert r.status_code==200 and 'key' not in r.json()

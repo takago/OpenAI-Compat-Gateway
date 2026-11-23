@@ -50,50 +50,47 @@ def test_ui_uses_list_and_edit_separation():
     assert "diagnose_backend" not in (HTML.parent / "gateway.py").read_text(encoding="utf-8")
 
 
-def test_dedicated_key_form_shows_backend_model_names():
-    from pathlib import Path
-    html=(Path(__file__).resolve().parents[1] / "admin.html").read_text()
-    assert 'id="key-backend-models"' in html
-    assert 'function updateDedicatedModels()' in html
-    assert "E('key-backend').onchange=updateDedicatedModels" in html
-    assert "state.models.filter(m=>m.backend_id===b.id)" in html
-    assert 'const backendEndpoints=' in html
+def test_passthrough_form_targets_any_registered_backend():
+    html = HTML.read_text(encoding="utf-8")
+    assert 'id="key-backend"' in html
+    assert "E('key-backend').replaceChildren(...state.backends.map" in html
+    assert 'id="key-passthrough-note"' in html
+    assert 'id="key-backend-models"' not in html
+    assert 'id="key-backend-endpoints-wrap"' not in html
 
 
-def test_dedicated_endpoints_are_consistent_across_backend_and_model_tabs():
+def test_custom_endpoints_are_not_hard_coded():
     page = HTML.read_text(encoding="utf-8")
-    assert "function dedicatedEndpoints(kind)" in page
-    assert "function modelEndpoints(model)" in page
-    assert "...dedicatedEndpoints(b.kind)" in page
+    assert "function dedicatedEndpoints(kind)" not in page
+    assert "function modelEndpoints(model){return arr(model.endpoints)}" in page
     assert "endpointTags(ep,modelEndpoints(m))" in page
-    assert "GET /v1/audio/voices" in page
-    assert "POST /v1/audio/voices/combine" in page
+    assert "GET /v1/audio/voices" not in page
+    assert "POST /v1/audio/voices/combine" not in page
 
-def test_nonstandard_endpoint_tags_have_lime_background():
+
+def test_lime_badge_is_passthrough_only():
     page = HTML.read_text(encoding="utf-8")
     assert ".item-tag.endpoint-custom{background:#d8ed9c" in page
-    assert "if(!STANDARD_ENDPOINTS.has(ep))t.classList.add('endpoint-custom')" in page
+    assert "badge=miniTag('パススルー')" in page
+    assert "badge.classList.add('endpoint-custom')" in page
+    assert "if(!STANDARD_ENDPOINTS.has(ep))" not in page
 
 
-def test_key_type_labels_and_openai_model_choices():
+def test_key_type_labels_and_model_choices():
     page = HTML.read_text(encoding="utf-8")
-    assert '<option value="openai">標準キー</option>' in page
-    assert '<option value="dedicated">拡張キー</option>' in page
+    assert '<option value="openai">統合キー</option>' in page
+    assert '<option value="dedicated">パススルーキー</option>' in page
     assert 'すべての公開モデル' in page
-    assert "k.backend_id?'拡張キー':'標準キー'" in page
+    assert "k.backend_id?'パススルーキー':'統合キー'" in page
     assert "m.published&&state.backends.some(b=>b.id===m.backend_id&&b.enabled)" in page
-    assert 'すべてのOpenAI互換モデル' not in page
 
 
-def test_dedicated_key_form_shows_readonly_endpoints():
+def test_passthrough_form_does_not_list_endpoint_names():
     page = HTML.read_text(encoding="utf-8")
-    assert 'id="key-backend-endpoints-wrap"' in page
-    assert 'id="key-backend-endpoints"' in page
-    assert "const target=E('key-backend-endpoints');" in page
-    assert "endpointTags(target,endpoints);" in page
-    assert "...dedicatedEndpoints(backend.kind)" in page
-    assert "E('key-backend-endpoints-wrap').classList.toggle('hidden',!dedicated)" in page
-    assert '対応エンドポイント</div><div id="key-backend-endpoints"' in page
+    assert "function updateKeyKind()" in page
+    assert "E('key-passthrough-note').classList.toggle('hidden',!dedicated)" in page
+    assert "function dedicatedEndpoints(kind)" not in page
+    assert "key-backend-endpoints" not in page
 
 
 def test_standard_key_and_usage_labels():
@@ -118,7 +115,8 @@ def test_key_table_has_separate_endpoint_and_model_columns():
     assert "makeTable(E('key-list'),['キー名','有効期限','状態','エンドポイント','モデル','操作'])" in page
     assert "const endpointsCell=appendCell(tr,'','compact-cell')" in page
     assert "const modelsCell=appendCell(tr,'','compact-cell')" in page
-    assert "const modelNames=[...new Set(state.models.filter(m=>m.backend_id===k.backend_id).map(m=>m.public_id))]" in page
+    assert "passthroughTag(endpointsCell)" in page
+    assert "const backend=node('div','バックエンドID: '+k.backend_id)" in page
     assert "appendEditorRow(keyBody,tr,6" in page
     assert "許可エンドポイント・モデル" not in page
     assert "特定バックエンド専用キー" not in page
