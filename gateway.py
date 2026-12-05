@@ -26,6 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from starlette.background import BackgroundTask
 from management import CAPABILITIES, Store, password_check, validate_url, hash_key
 from endpoints import ROUTES, ENDPOINTS, normalize
+from realtime import profiles, validate_profile, voice_body, install_ws, CAP
 
 LOG = logging.getLogger("compat_gateway")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -323,6 +324,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
                 caps=json.loads(m["endpoints"])
                 if any(store.allowed(key,cap,m["public_id"]) for cap in caps):
                     result.append({"id":m["public_id"],"object":"model","created":0,"owned_by":m["backend_id"]})
+        result.extend({"id":p["id"],"object":"model","created":0,"owned_by":"gateway"} for p in profiles(store,"realtime") if store.allowed(key,CAP,p["id"]))
         return result
 
     @app.middleware("http")
@@ -429,6 +431,12 @@ def create_app(config_path: str | None = None) -> FastAPI:
             backend=next(b for b in store.backends() if b["id"]==selected["backend_id"])
             if model is not None:
                 body=replace_model(content_type,body,model,upstream_id)
+        if dedicated is None and cap == "audio_speech" and _media_type(content_type) == "application/json":
+            data = _parse_json_request(body)
+            if not isinstance(data,dict): raise HTTPException(400,"Expected JSON object")
+            rewritten = voice_body(store,data,selected["public_id"])
+            if rewritten is not data:
+                body=json.dumps(rewritten,ensure_ascii=False).encode()
         headers={k:v for k,v in request.headers.items() if k.lower() not in HOP | {"authorization","x-api-key","cookie","accept-encoding"}}
         if upstream_key(backend):
             headers["authorization"]="Bearer "+upstream_key(backend)
@@ -538,7 +546,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
     async def admin_state(request:Request):
         admin_guard(request)
         token=request.cookies.get("ocg_session","")
-        return {"csrf":session_csrf(session_secret,token),"endpoints":sorted(ENDPOINTS),"backends":[{k:v for k,v in b.items() if k not in {"api_key", "dedicated_key_hash"}} for b in store.backends()],"models":store.models(),"keys":store.keys(),"metrics":store.metrics()}
+        return {"csrf":session_csrf(session_secret,token),"endpoints":sorted(ENDPOINTS),"backends":[{k:v for k,v in b.items() if k not in {"api_key", "dedicated_key_hash"}} for b in store.backends()],"models":store.models(),"keys":store.keys(),"metrics":store.metrics(),"voices":profiles(store,"voice"),"realtime":profiles(store,"realtime")}
 
     @app.post("/admin/api/logout")
     async def logout(request:Request):
@@ -617,10 +625,12 @@ def create_app(config_path: str | None = None) -> FastAPI:
             raise HTTPException(400, "Invalid public model ID")
         try:
             endpoints = normalize(data.get("endpoints", []))
+            if CAP in endpoints: raise ValueError("Realtime profiles are managed in the Realtime tab")
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         try:
             with store.db() as db:
+                if db.execute("SELECT 1 FROM audio_profiles WHERE kind='realtime' AND id=?",(public,)).fetchone(): raise HTTPException(409,"Realtime ID already exists")
                 backend_row=db.execute("SELECT kind FROM backends WHERE id=?", (bid,)).fetchone()
                 if backend_row is None:
                     raise HTTPException(404, "Backend not found")
@@ -654,6 +664,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
             raise HTTPException(400,"Invalid public model ID")
         try:
             endpoints = normalize(data.get("endpoints", [])) if "endpoints" in data else None
+            if endpoints and CAP in endpoints: raise ValueError("Use Realtime profiles")
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         try:
@@ -663,6 +674,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
                     raise HTTPException(404,"Model not found")
                 if public is None:
                     public = current["public_id"]
+                if db.execute("SELECT 1 FROM audio_profiles WHERE kind='realtime' AND id=?",(public,)).fetchone(): raise HTTPException(409,"Realtime ID already exists")
                 values = json.dumps(endpoints) if endpoints is not None else current["endpoints"]
                 hidden = int(bool(data["hidden"])) if "hidden" in data else current["hidden"]
                 cur=db.execute("UPDATE models SET public_id=?,published=?,endpoints=?,hidden=? WHERE backend_id=? AND upstream_id=?",(public,int(bool(data.get("published",current["published"]))),values,hidden,bid,upstream))
@@ -692,6 +704,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
             seen.add(pair)
             try:
                 endpoints=normalize(item.get("endpoints",[]))
+                if CAP in endpoints: raise ValueError("Use Realtime profiles")
             except ValueError as exc:
                 raise HTTPException(400,str(exc))
             validated.append((bid,upstream,public,int(bool(item.get("published",False))),json.dumps(endpoints)))
@@ -706,6 +719,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
                 if len(set(wanted)) != len(wanted):
                     raise HTTPException(409,"Duplicate public model IDs")
                 for public in wanted:
+                    if db.execute("SELECT 1 FROM audio_profiles WHERE kind='realtime' AND id=?",(public,)).fetchone(): raise HTTPException(409,"Realtime ID already exists")
                     row=db.execute("SELECT backend_id,upstream_id FROM models WHERE public_id=?",(public,)).fetchone()
                     if row and (row["backend_id"],row["upstream_id"]) not in seen:
                         raise HTTPException(409,"Public model ID already exists: "+public)
@@ -845,6 +859,32 @@ def create_app(config_path: str | None = None) -> FastAPI:
         # Existing sessions may be invalid after restore; a service restart is recommended.
         return {"ok":True,"message":"Restored. Restart the gateway service before further use."}
 
+    @app.post("/admin/api/audio-profiles/{kind}")
+    async def save_audio_profile(kind: str, request: Request):
+        admin_guard(request,True)
+        p=validate_profile(store,kind,await request.json())
+        with store.db() as db:
+            db.execute("INSERT INTO audio_profiles VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",(kind,p['id'],json.dumps(p)))
+        return {"ok":True}
+
+    @app.delete("/admin/api/audio-profiles/{kind}/{name}")
+    async def delete_audio_profile(kind: str, name: str, request: Request):
+        admin_guard(request,True)
+        with store.db() as db: db.execute("DELETE FROM audio_profiles WHERE kind=? AND id=?",(kind,name))
+        return {"ok":True}
+
+    @app.get("/admin/realtime-test",response_class=HTMLResponse)
+    async def realtime_test_page(request: Request):
+        admin_guard(request)
+        return HTMLResponse(Path(__file__).with_name("realtime-test.html").read_text(encoding="utf8"),headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Frame-Options":"DENY"})
+
+    def test_socket_guard(ws,csrf_value):
+        token=ws.cookies.get("ocg_session","")
+        if not admin_enabled or not session_verify(session_secret,token) or not store.valid_admin_session(token): return False
+        if csrf_value is None: return True
+        return isinstance(csrf_value,str) and hmac.compare_digest(csrf_value,session_csrf(session_secret,token))
+
+    install_ws(app,store,upstream_key,test_socket_guard)
     return app
 
 

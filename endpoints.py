@@ -8,7 +8,7 @@ ROUTES = {
     "images_edits": "POST /v1/images/edits", "images_variations": "POST /v1/images/variations",
     "videos": "POST /v1/videos",
 }
-ENDPOINTS = set(ROUTES.values())
+ENDPOINTS = set(ROUTES.values()) | {"WS /v1/realtime"}
 def normalize(values):
     if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
         raise ValueError("Expected a list of endpoint strings")

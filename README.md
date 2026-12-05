@@ -157,3 +157,8 @@ MIT License. Copyright (c) 2026 TAKAGO LAB.
 ## Administration interface language
 
 The admin interface supports **English and Japanese**. On first visit, it follows your browser's preferred language. Use the **JA / EN** control at the top right to switch at any time. Your choice is saved in the browser, and it does not change API behavior or stored configuration.
+
+
+## Realtime and Voices (development preview)
+
+See [REALTIME.ja.md](REALTIME.ja.md) for setup and limitations. This preview implements a WebSocket GA subset, not full Realtime compatibility.

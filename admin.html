@@ -102,12 +102,16 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 <nav aria-label="管理機能" class="tab-nav" role="tablist">
 <button aria-controls="panel-backends" aria-selected="true" data-tab="backends" id="tab-backends" role="tab" tabindex="0" type="button">バックエンド</button>
 <button aria-controls="panel-models" aria-selected="false" data-tab="models" id="tab-models" role="tab" tabindex="-1" type="button">モデル</button>
+<button aria-controls="panel-voices" aria-selected="false" data-tab="voices" id="tab-voices" role="tab" tabindex="-1" type="button">Voices</button>
+<button aria-controls="panel-realtime" aria-selected="false" data-tab="realtime" id="tab-realtime" role="tab" tabindex="-1" type="button">Realtime</button>
 <button aria-controls="panel-keys" aria-selected="false" data-tab="keys" id="tab-keys" role="tab" tabindex="-1" type="button">APIキー</button>
 <button aria-controls="panel-usage" aria-selected="false" data-tab="usage" id="tab-usage" role="tab" tabindex="-1" type="button">利用状況</button>
 </nav>
 <section aria-labelledby="tab-backends" class="tab-panel" id="panel-backends" role="tabpanel"><div class="compact-toolbar"><span class="muted count" id="backend-count"></span><button type="button" id="backend-add-btn" class="primary">＋ 追加</button></div><div class="list-region" id="backend-list"></div>
 <details id="backend-details"><summary>バックエンド追加フォーム</summary><form id="backend-form"><label>バックエンドID<input id="backend-id" pattern="[A-Za-z0-9_-]+" placeholder="ollama-01" required=""/></label><label>API URL（/v1まで）<input id="backend-url" placeholder="http://192.168.1.10:11434/v1" required="" type="url"/></label><label>バックエンドAPIキー（変更しない場合は空欄）<input autocomplete="new-password" id="backend-apikey" type="password"/></label><label class="inline-label"><input id="backend-apikey-clear" type="checkbox"/> 登録済みのバックエンドAPIキーを削除</label><label><input checked="" id="backend-enabled" type="checkbox"/> 有効</label><label><input checked="" id="backend-discover" type="checkbox"/> /v1/modelsから自動取得</label><div class="toolbar"><button class="primary">保存</button><button id="backend-reset" type="button">入力をクリア</button></div></form></details></section>
 <section aria-labelledby="tab-models" class="tab-panel hidden" id="panel-models" role="tabpanel"><div id="discover-status"></div><details id="manual-model-details"><summary>モデル追加フォーム</summary><form id="manual-model-form"><label>バックエンドID<select id="manual-model-backend" required=""></select></label><label>元モデルID<input id="manual-model-upstream" placeholder="model-name" required=""/></label><label>公開モデル名（省略時は同じID）<input id="manual-model-public" placeholder="model-name"/></label><label>対応エンドポイント</label><div class="chips" id="manual-model-endpoints"></div><label><input id="manual-model-published" type="checkbox"/> 追加時に公開する</label><button class="primary">モデルを追加</button></form></details><div class="compact-toolbar model-toolbar"><input aria-label="モデル検索" id="model-search" placeholder="モデル検索" type="search"/><select aria-label="バックエンドで絞り込み" id="model-filter"><option value="">すべてのバックエンド</option></select><label class="inline-label"><input id="show-hidden" type="checkbox"/> 非表示も表示</label><span class="muted count" id="model-count"></span><button id="refresh" type="button">再取得</button><button id="manual-add-btn" type="button" class="primary">＋ 追加</button></div><div class="list-region" id="model-list"></div></section>
+<section aria-labelledby="tab-voices" class="tab-panel hidden" id="panel-voices" role="tabpanel"><div class="compact-toolbar"><button id="voice-add" class="primary">＋ 追加</button></div><div id="voice-list"></div><div id="voice-editor"></div></section>
+<section aria-labelledby="tab-realtime" class="tab-panel hidden" id="panel-realtime" role="tabpanel"><div class="compact-toolbar"><button id="rt-add" class="primary">＋ 追加</button><button type="button" id="rt-test" onclick="window.open('/admin/realtime-test','_blank','noopener')">テスト対話</button></div><div id="rt-list"></div><div id="rt-editor"></div></section>
 <section aria-labelledby="tab-keys" class="tab-panel hidden" id="panel-keys" role="tabpanel"><div class="compact-toolbar"><span class="muted count" id="key-count"></span><button id="key-add-btn" type="button" class="primary">＋ 追加</button></div><div class="key-box hidden" id="key-reveal"><strong id="key-reveal-title">発行したAPIキー</strong><code id="key-secret"></code><button class="primary" id="key-copy">キーをコピー</button><button id="key-hide">表示を閉じる</button><small>この画面を閉じると，キー全文は再表示できません．</small></div><div class="list-region" id="key-list"></div>
 <details id="key-details"><summary>APIキー発行フォーム</summary><form id="key-form"><label>キー名<input id="key-name" placeholder="students" required=""/></label><label>キー種別<select id="key-kind"><option value="openai">統合キー</option><option value="dedicated">パススルーキー</option></select></label><label class="hidden" id="key-backend-wrap">対象バックエンド<select id="key-backend"></select></label><p class="muted hidden" id="key-passthrough-note">選択したバックエンドの /v1/ 以下を透過中継します．独自APIの変更・削除操作も可能なため，信頼できる利用者に発行してください．</p><div id="key-standard-fields"><label>許可するAPIエンドポイント</label><div class="toolbar"><label><input id="key-all-caps" type="checkbox"/> すべての機能</label></div><div class="chips" id="key-capabilities"></div><label>利用できるモデル</label><div class="toolbar"><label><input checked="" id="key-all-models" type="checkbox"/> すべての公開モデル</label></div><div class="chips" id="key-model-options"></div></div><label>有効期限<select id="key-expiry"><option value="none">無期限</option><option value="7">7日</option><option value="30">30日</option><option value="90">90日</option><option value="custom">日時指定（JST）</option></select></label><label class="hidden" id="key-date-wrap">終了日時（JST）<input id="key-date" type="datetime-local"/></label><button class="primary">APIキーを発行</button></form></details></section>
 <section aria-labelledby="tab-usage" class="tab-panel hidden" id="panel-usage" role="tabpanel"><div class="scroll" id="metrics"></div><details><summary>設定のバックアップ・復元</summary><p class="muted">バックアップにはAPIキーのハッシュやバックエンドの認証情報が含まれます．厳重に保管してください．復元前に既存データをバックアップし，復元後はサービスを再起動してください．</p><button id="backup-download" type="button">SQLiteバックアップを保存</button><label>バックアップファイル（.sqlite3）<input accept=".sqlite3,.db" id="backup-file" type="file"/></label><button class="danger" id="backup-restore" type="button">バックアップから復元</button></details></section></div>
@@ -117,6 +121,7 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 (function(){
 'use strict';
 const translations = {
+  "テスト対話": "Test conversation",
   "OpenAI-Compat-Gateway 管理": "OpenAI-Compat-Gateway Admin",
   "管理機能": "Administration",
   "モデル検索": "Search models",
@@ -341,7 +346,7 @@ apply();
 </script>
 <script>
 'use strict';let csrf='',state=null,visibleKey='',activeTab='backends';const E=id=>document.getElementById(id);
-const TAB_IDS=['backends','models','keys','usage'];
+const TAB_IDS=['backends','models','voices','realtime','keys','usage'];
 function switchTab(tab,focus=false){
  if(!TAB_IDS.includes(tab))return;
  activeTab=tab;
@@ -363,6 +368,7 @@ for(const id of TAB_IDS){
 }
 switchTab(activeTab);
 const CAPS=[['POST /v1/chat/completions','POST /v1/chat/completions'],['POST /v1/completions','POST /v1/completions'],['POST /v1/responses','POST /v1/responses'],['POST /v1/embeddings','POST /v1/embeddings'],['POST /v1/audio/transcriptions','POST /v1/audio/transcriptions'],['POST /v1/audio/translations','POST /v1/audio/translations'],['POST /v1/audio/speech','POST /v1/audio/speech'],['POST /v1/images/generations','POST /v1/images/generations'],['POST /v1/images/edits','POST /v1/images/edits'],['POST /v1/images/variations','POST /v1/images/variations'],['POST /v1/videos','POST /v1/videos']];
+const KEY_CAPS=[...CAPS,['WS /v1/realtime','WS /v1/realtime']];
 const node=(tag,text)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=String(text);return e};const td=(tr,value)=>tr.append(node('td',value));const say=s=>E('message').textContent=s;const arr=v=>{try{return JSON.parse(v)}catch{return []}};
 function makeChecks(parent,items,prefix,selected){parent.replaceChildren();for(const [id,label] of items){const l=node('label'),i=node('input');i.type='checkbox';i.value=id;i.id=prefix+id;i.checked=selected.includes(id);l.append(i,node('span',label));parent.append(l)}}
 const checked=id=>[...E(id).querySelectorAll('input[type=checkbox]:checked')].map(x=>x.value);
@@ -422,7 +428,26 @@ function appendEditorRow(body,row,columns,openEditor){
 }
 function appendActions(tr,buttons){const cell=appendCell(tr,'');const area=node('div');area.className='compact-actions';
  for(const [label,handler,cls] of buttons)area.append(actionButton(label,handler,cls||''));cell.append(area);return cell}
+function realtimeKeyModels(){return (state.realtime||[]).map(m=>[m.id,m.id]);}
+function audioEditor(kind,p={}){
+ const voice=kind==='voice', root=E(voice?'voice-editor':'rt-editor');root.replaceChildren();
+ const form=node('form');form.className='panel editor-grid';const fields={};
+ function field(name,label,value='',options=null){const l=node('label',label);const input=node(options?'select':'input');if(options){input.append(...options.map(x=>new Option(x||'—',x)));}else input.type='text';if(!options||options.includes(value))input.value=value??'';fields[name]=input;l.append(input);form.append(l);return input;}
+ const models=ep=>state.models.filter(m=>m.published&&m.seen&&m.backend_enabled&&arr(m.endpoints).includes(ep)).map(m=>m.public_id);
+ const id=field('id','公開ID',p.id);id.required=true;id.readOnly=!!p.id;
+ if(voice){field('tts','TTSモデル',p.tts,models('POST /v1/audio/speech'));field('upstream_voice','バックエンド音声ID',p.upstream_voice);const l=node('label','追加パラメータ（JSON）');const a=node('textarea');a.rows=5;a.value=JSON.stringify(p.extra||{},null,2);fields.extra=a;l.append(a);form.append(l);}
+ else{field('stt','STTモデル',p.stt,models('POST /v1/audio/transcriptions'));field('llm','LLMモデル（ASRのみの場合は空欄）',p.llm,['',...models('POST /v1/chat/completions')]);field('reasoning_effort','Reasoning Effort（auto は未指定）',p.reasoning_effort||'auto',['auto','none','low','medium','high']);field('tts','TTSモデル',p.tts,['',...models('POST /v1/audio/speech')]);field('voice','既定音声ID',p.voice);field('threshold','VAD閾値',p.threshold??0.5);field('silence_ms','発話終了判定（ms）',p.silence_ms??400);field('prefix_ms','発話前保持（ms）',p.prefix_ms??300);field('tts_rate','TTS PCMサンプルレート（Hz）',p.tts_rate??24000);}
+ const save=node('button','保存');save.className='primary';form.append(save,actionButton('閉じる',()=>root.replaceChildren()));
+ form.onsubmit=async e=>{e.preventDefault();try{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value]));if(voice)data.extra=JSON.parse(data.extra);if(await act(()=>api('audio-profiles/'+kind,'POST',data)))root.replaceChildren();}catch(err){say(err.message)}};root.append(form);
+}
+function renderAudio(){
+ for(const [kind,rows,root] of [['voice',state.voices||[],'voice-list'],['realtime',state.realtime||[],'rt-list']]){
+ const voice=kind==='voice';const body=makeTable(E(root),voice?['公開ID','TTSモデル','バックエンド音声ID','操作']:['公開ID','STT','LLM','Reasoning Effort','TTS','既定音声','操作']);
+ for(const p of rows){const tr=node('tr');for(const k of voice?['id','tts','upstream_voice']:['id','stt','llm','reasoning_effort','tts','voice'])appendCell(tr,k==='reasoning_effort'?(p[k]||'auto'):(p[k]||'—'));appendActions(tr,[['編集',()=>audioEditor(kind,p)],['削除',()=>{if(confirm(p.id+' を削除しますか？'))act(()=>api('audio-profiles/'+kind+'/'+encodeURIComponent(p.id),'DELETE'))},'danger']]);body.append(tr);}}
+}
+E('voice-add').onclick=()=>audioEditor('voice');E('rt-add').onclick=()=>audioEditor('realtime');
 function render(){
+ renderAudio();
  E('backend-count').textContent=state.backends.length+' 件';
  E('key-count').textContent=state.keys.length+' 件';
  const previousBackend=E('key-backend').value;
@@ -474,7 +499,7 @@ function render(){
    passthroughTag(endpointsCell);
    const backend=node('div','バックエンドID: '+k.backend_id);backend.className='compact-secondary';modelsCell.append(backend);
   }else{
-   endpointTags(endpointsCell,arr(k.capabilities).includes('*')?CAPS.map(([ep])=>ep):arr(k.capabilities));
+   endpointTags(endpointsCell,arr(k.capabilities).includes('*')?KEY_CAPS.map(([ep])=>ep):arr(k.capabilities));
    modelsCell.append(node('div',arr(k.models).includes('*')?'すべての公開モデル':arr(k.models).join('，')||'なし'));
   }
   appendActions(tr,[['編集',()=>appendEditorRow(keyBody,tr,6,cell=>editKey(k,cell))],
@@ -483,7 +508,7 @@ function render(){
   keyBody.append(tr);
  }
  if(!state.keys.length){const tr=node('tr');const cell=appendCell(tr,'APIキーは未登録です．「＋ 追加」から作成してください．');cell.colSpan=6;keyBody.append(tr)}
- makeChecks(E('key-model-options'),state.models.filter(m=>m.published&&state.backends.some(b=>b.id===m.backend_id&&b.enabled)).map(m=>[m.public_id,m.public_id]),'km-',[]);
+ makeChecks(E('key-model-options'),state.models.filter(m=>m.published&&state.backends.some(b=>b.id===m.backend_id&&b.enabled)).map(m=>[m.public_id,m.public_id]).concat(realtimeKeyModels()),'km-',[]);
  E('key-model-options').classList.toggle('hidden',E('key-all-models').checked);
  const metrows=state.metrics.map(x=>{const tr=node('tr');const k=state.keys.find(k=>k.id===x.key_id);const name=k?k.name+'（キーID: '+x.key_id+'）':'キーID: '+x.key_id+'（削除済み）';[name,x.capability,x.requests,x.average_ms].forEach(v=>td(tr,v));return tr});
  E('metrics').replaceChildren(table(['APIキー','エンドポイント','件数','平均応答開始 ms'],metrows));
@@ -499,12 +524,12 @@ function editKey(k,card){const s=node('div');s.className='editor-card';
    const actions=node('div');actions.className='editor-actions';actions.append(actionButton('キャンセル',()=>s.remove()),actionButton('保存',async()=>{try{let expires=null;if(di.value){const ms=Date.parse(di.value+':00+09:00');if(!Number.isFinite(ms))throw Error('期限が不正です');expires=Math.floor(ms/1000)}const r=await act(()=>api('keys/'+k.id,'PATCH',{expires_at:expires,enabled:en.checked}),'キー設定を変更しました');if(r)s.remove()}catch(err){say(err.message)}},'primary'));s.append(actions);card.append(s);return;
  }
  const l=node('div','許可するAPIエンドポイント');l.className='item-label';s.append(l);
- const cs=node('div');cs.className='chips';makeChecks(cs,CAPS,'ec-',arr(k.capabilities).includes('*')?CAPS.map(c=>c[0]):arr(k.capabilities));s.append(cs);
+ const cs=node('div');cs.className='chips';makeChecks(cs,KEY_CAPS,'ec-',arr(k.capabilities).includes('*')?KEY_CAPS.map(c=>c[0]):arr(k.capabilities));s.append(cs);
  const ac=node('label'),all=node('input');all.type='checkbox';all.checked=arr(k.capabilities).includes('*');ac.className='inline-label';ac.append(all,node('span','すべてのエンドポイント'));s.append(ac);
  cs.classList.toggle('hidden',all.checked);all.onchange=()=>cs.classList.toggle('hidden',all.checked);
  const ml=node('label','利用可能なモデル');const sel=node('div');sel.className='chips';const allModels=node('input');allModels.type='checkbox';
  allModels.checked=arr(k.models).includes('*');const allL=node('label');allL.className='inline-label';allL.append(allModels,node('span','すべての公開モデル'));
- const modelItems=state.models.filter(m=>m.published&&state.backends.some(b=>b.id===m.backend_id&&b.enabled)).map(m=>[m.public_id,m.public_id]);makeChecks(sel,modelItems,'edit-model-',arr(k.models));sel.classList.toggle('hidden',allModels.checked);allModels.onchange=()=>sel.classList.toggle('hidden',allModels.checked);
+ const modelItems=state.models.filter(m=>m.published&&state.backends.some(b=>b.id===m.backend_id&&b.enabled)).map(m=>[m.public_id,m.public_id]).concat(realtimeKeyModels());makeChecks(sel,modelItems,'edit-model-',arr(k.models));sel.classList.toggle('hidden',allModels.checked);allModels.onchange=()=>sel.classList.toggle('hidden',allModels.checked);
  s.append(ml,allL,sel);
  const dl=node('label','有効期限（日本時間，空欄は無期限）'),di=node('input');di.type='datetime-local';if(k.expires_at!=null)di.value=new Date(k.expires_at*1000+9*3600000).toISOString().slice(0,16);dl.append(di);s.append(dl);
  const enabled=node('label'),en=node('input');en.type='checkbox';en.checked=!!k.enabled;enabled.className='inline-label';enabled.append(en,node('span','キーを有効にする'));s.append(enabled);
@@ -514,7 +539,7 @@ function editKey(k,card){const s=node('div');s.className='editor-card';
 
 function revealKey(secret,title){const box=E('key-reveal');const panel=E('panel-keys');panel.insertBefore(box,panel.children[1]);switchTab('keys');visibleKey=secret;E('key-secret').textContent=secret;E('key-reveal-title').textContent=title;E('key-reveal').classList.remove('hidden');E('key-reveal').scrollIntoView({block:'center',behavior:'smooth'})}
 async function discoverSummary(result){const r=result?.results||[result?.discovery].filter(Boolean);E('discover-status').replaceChildren();if(!r.length)return;const box=node('div');box.className='panel';for(const x of r){const line=node('div',x.backend+'：モデル '+(x.status==='ok'?x.models+' 件':x.status==='error'?'取得失敗 — '+x.message:'取得せず'));box.append(line)}E('discover-status').append(box)}
-makeChecks(E('manual-model-endpoints'),CAPS,'manual-',[]);makeChecks(E('key-capabilities'),CAPS,'kc-',[]);
+makeChecks(E('manual-model-endpoints'),CAPS,'manual-',[]);makeChecks(E('key-capabilities'),KEY_CAPS,'kc-',[]);
 E('model-filter').onchange=render;E('show-hidden').onchange=render;E('model-search').oninput=render;
 E('backend-add-btn').onclick=()=>{const d=E('backend-details');d.open=!d.open;if(d.open)E('backend-id').focus()};
 E('manual-add-btn').onclick=()=>{const d=E('manual-model-details');d.open=!d.open;if(d.open)E('manual-model-backend').focus()};

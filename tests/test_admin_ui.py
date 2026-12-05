@@ -10,10 +10,10 @@ class Inspector(HTMLParser):
     def handle_starttag(self, tag, attrs):
         self.tags.append((tag, dict(attrs)))
 
-def test_four_accessible_tabs_and_panels():
+def test_six_accessible_tabs_and_panels():
     inspector = Inspector()
     inspector.feed(HTML.read_text(encoding="utf-8"))
-    for name in ("backends", "models", "keys", "usage"):
+    for name in ("backends", "models", "voices", "realtime", "keys", "usage"):
         tabs = [a for t, a in inspector.tags if t == "button" and a.get("id") == "tab-" + name]
         panels = [a for t, a in inspector.tags if t == "section" and a.get("id") == "panel-" + name]
         assert len(tabs) == len(panels) == 1

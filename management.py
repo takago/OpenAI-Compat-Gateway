@@ -48,6 +48,7 @@ class Store:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS audio_profiles (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
             CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS backends (
                 id TEXT PRIMARY KEY, url TEXT NOT NULL, capabilities TEXT NOT NULL,
@@ -212,7 +213,7 @@ class Store:
                     db.execute("UPDATE models SET seen=1 WHERE backend_id=? AND upstream_id=?", (backend_id, mid))
                 else:
                     public_id = mid
-                    if db.execute("SELECT 1 FROM models WHERE public_id=?", (mid,)).fetchone():
+                    if db.execute("SELECT 1 FROM models WHERE public_id=?", (mid,)).fetchone() or db.execute("SELECT 1 FROM audio_profiles WHERE kind='realtime' AND id=?",(mid,)).fetchone():
                         public_id = f"{backend_id}::{mid}"
                     db.execute("INSERT INTO models(backend_id,upstream_id,public_id,published,seen,manual,endpoints) VALUES (?,?,?,?,1,0,?)", (backend_id, mid, public_id, 0, json.dumps([])))
 
