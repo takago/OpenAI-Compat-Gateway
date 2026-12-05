@@ -51,11 +51,11 @@ For transcription-only connections use `?intent=transcription` if exactly one au
 
 ## Browser test conversation
 
-Open the Realtime tab in the administration dashboard and click the test conversation button (`/admin/realtime-test`). Select a model and voice, enter an authorized Integration Key and start the conversation. HTTPS (or a browser-trusted local secure context) and microphone permission are required. Chrome or Edge is recommended.
+Open the API Test tab and choose Realtime (or open `/admin/realtime-test` directly). Select a model and voice and start the conversation. No API key is required. HTTPS (or a browser-trusted local secure context) and microphone permission are required. Chrome or Edge is recommended.
 
 Browser-native AEC, noise suppression and automatic gain control are enabled by default. AudioWorklet converts microphone input to 24 kHz PCM16, and Web Audio handles playback. Device selection and AEC effectiveness depend on the browser and acoustic environment.
 
-The private `/admin/realtime-test/ws` endpoint validates the administrator session, CSRF token and Integration Key, and uses the same Realtime engine as the public endpoint. The key is not stored in the URL or browser storage. Enable WebSocket Upgrade for this admin path if using a reverse proxy.
+The private `/admin/realtime-test/ws` endpoint validates the administrator session and CSRF token and uses the same Realtime engine as the public endpoint. The public endpoint still requires an Integration Key. Enable WebSocket Upgrade for this admin path if using a reverse proxy.
 
 ## Apache reverse proxy
 

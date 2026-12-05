@@ -18,6 +18,14 @@
 
 Realtimeのセットアップ，公式Python SDKおよびOpen WebUIからの利用方法，対応範囲は [Realtime・Voices利用ガイド](REALTIME.ja.md) を参照してください．WebRTCは未対応です．
 
+## API Test（管理者向け）
+
+管理画面の **API Test** タブから公開済みモデルを選択し，APIキーを入力せずに試せます．対象は Chat Completions，Transcriptions / Translations，Speech，Images（生成・編集・バリエーション），Videos（生成・状態・結果取得），Embeddings，Realtime です．詳細設定では追加JSONを指定できます．独自APIやキーの権限検証は対象外です．
+
+管理者セッションとCSRFを検証した専用経路から通常のルーティングを共用します．公開 `/v1/` の認証は変わりません．利用状況では Administrator Test として集計します．生成結果や対話履歴はブラウザ内で一時的に扱います（動画ジョブの管理情報は既存の仕組みで保存）．
+
+LLMの画像・音声・動画入力は `image_url`，`input_audio`，`video_url` を使用します．対応形式はモデル・バックエンドに依存します．マイク録音はブラウザ内で16 kHz・モノラル・16 bit PCM WAVに変換します．STTへのWebMファイル入力もWAVに変換します．動画ジョブは2秒間隔で状態を確認し，完了後に自動で動画を取得します．中止はブラウザ側の通信中止であり，上流の生成停止を保証しません．
+
 ## 2つのアクセス方式：統合とパススルー
 
 APIキーには，OpenAI標準APIをモデル単位でまとめる**統合キー**と，指定した1台のバックエンドへ直接転送する**パススルーキー**があります．

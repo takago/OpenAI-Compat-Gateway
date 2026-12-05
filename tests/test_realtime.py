@@ -69,6 +69,9 @@ def test_voice_and_realtime(tmp_path, monkeypatch):
             assert ws.receive_json()['type']=='session.created'
             ws.send_json({'type':'session.update','session':{'type':'realtime','audio':{'input':{'turn_detection':None}}}})
             assert ws.receive_json()['type']=='session.updated'
+        with c.websocket_connect('/admin/realtime-test/ws') as ws:
+            ws.send_json({'type':'test.authenticate','csrf':csrf,'model':'local-realtime'})
+            assert ws.receive_json()['type']=='session.created'
         for bad in ({'csrf':None,'api_key':token},{'csrf':'wrong','api_key':token},{'csrf':csrf,'api_key':restricted}):
             with pytest.raises(WebSocketDisconnect):
                 with c.websocket_connect('/admin/realtime-test/ws') as ws:

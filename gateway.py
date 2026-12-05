@@ -437,7 +437,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
             rewritten = voice_body(store,data,selected["public_id"])
             if rewritten is not data:
                 body=json.dumps(rewritten,ensure_ascii=False).encode()
-        headers={k:v for k,v in request.headers.items() if k.lower() not in HOP | {"authorization","x-api-key","cookie","accept-encoding"}}
+        headers={k:v for k,v in request.headers.items() if k.lower() not in HOP | {"authorization","x-api-key","cookie","accept-encoding","x-csrf-token"}}
         if upstream_key(backend):
             headers["authorization"]="Bearer "+upstream_key(backend)
         headers["accept-encoding"]="identity"
@@ -501,6 +501,42 @@ def create_app(config_path: str | None = None) -> FastAPI:
             raise HTTPException(401,"Administrator login required")
         if mutate and not hmac.compare_digest(request.headers.get("x-csrf-token",""),session_csrf(session_secret,token)):
             raise HTTPException(403,"CSRF token invalid")
+
+    @app.get("/admin/api-test", response_class=HTMLResponse)
+    async def api_test_page(request: Request):
+        admin_guard(request)
+        return HTMLResponse(Path(__file__).with_name("api-test.html").read_text(encoding="utf8"), headers={"Cache-Control":"no-store", "Referrer-Policy":"no-referrer", "X-Frame-Options":"SAMEORIGIN"})
+
+    @app.api_route("/admin/api/test/{path:path}", methods=["POST", "GET"])
+    async def admin_test_proxy(path: str, request: Request):
+        admin_guard(request, True)
+        raw = request.scope.get("raw_path", b"")
+        prefix = b"/admin/api/test/"
+        if not raw.startswith(prefix): raise HTTPException(400, "Invalid test path")
+        validate_proxy_path(b"/v1/" + raw[len(prefix):])
+        # Only standard test operations. No passthrough or arbitrary upstream URLs.
+        allowed = {"chat/completions", "embeddings", "audio/transcriptions", "audio/translations",
+                   "audio/speech", "images/generations", "images/edits", "images/variations", "videos"}
+        if not ((request.method == "POST" and path in allowed) or
+                (request.method == "GET" and re.fullmatch(r"videos/gw\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:/content)?", path))):
+            raise HTTPException(404, "Unsupported test endpoint")
+        # ID zero is reserved for admin tests, never issued as an API key.
+        request.state.key = {"id": 0, "capabilities": '["*"]', "models": '["*"]'}
+        request.state.dedicated_backend = None
+        # Do not forward administrator cookies, CSRF, or arbitrary browser headers.
+        scope = dict(request.scope)
+        scope["headers"] = [(k,v) for k,v in scope["headers"] if k.lower() in {b"content-type",b"accept"}]
+        clean = Request(scope, receive=request.receive)
+        result = await proxy(path, clean)
+        # Prevent upstream HTML, redirects and cacheable responses from executing
+        # in the privileged admin origin; the UI reads response bodies via fetch.
+        for h in ("location", "content-location", "cache-control", "expires"):
+            if h in result.headers: del result.headers[h]
+        result.headers["Cache-Control"] = "no-store"
+        result.headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+        result.headers["X-Content-Type-Options"] = "nosniff"
+        result.headers["Content-Disposition"] = "attachment"
+        return result
 
     @app.get("/admin",response_class=HTMLResponse)
     async def admin_page():
@@ -876,7 +912,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
     @app.get("/admin/realtime-test",response_class=HTMLResponse)
     async def realtime_test_page(request: Request):
         admin_guard(request)
-        return HTMLResponse(Path(__file__).with_name("realtime-test.html").read_text(encoding="utf8"),headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Frame-Options":"DENY"})
+        return HTMLResponse(Path(__file__).with_name("realtime-test.html").read_text(encoding="utf8"),headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Frame-Options":"SAMEORIGIN"})
 
     def test_socket_guard(ws,csrf_value):
         token=ws.cookies.get("ocg_session","")

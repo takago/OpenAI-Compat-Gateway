@@ -383,7 +383,7 @@ class Session:
 
 def install_ws(app,store,upstream_key,admin_guard=None):
     async def run(ws,secret,name,already_accepted=False,admin_check=None):
-        key=store.key_for(secret) if secret else None
+        key={"id":0,"capabilities":'["*"]',"models":'["*"]'} if admin_check and secret is None else (store.key_for(secret) if secret else None)
         if key and ws.query_params.get('intent')=='transcription' and not name:
             candidates=[p for p in profiles(store,'realtime') if not p['llm'] and store.allowed(key,CAP,p['id'])]
             if len(candidates)==1: name=candidates[0]['id']
@@ -396,7 +396,7 @@ def install_ws(app,store,upstream_key,admin_guard=None):
             await s.begin()
             while True:
                 e=await ws.receive_json()
-                current=store.key_for(secret)
+                current=key if admin_check and secret is None else store.key_for(secret)
                 if not current or not store.allowed(current,CAP,name) or (admin_check and not admin_check()):
                     await ws.close(code=1008);break
                 if not isinstance(e,dict):await s.error('Expected event object');continue
@@ -422,7 +422,7 @@ def install_ws(app,store,upstream_key,admin_guard=None):
                 if not isinstance(msg,dict) or msg.get('type')!='test.authenticate' or not isinstance(msg.get('csrf'),str) or not admin_guard(ws,msg['csrf']):
                     await ws.close(code=1008);return
                 secret=msg.get('api_key');name=msg.get('model')
-                if not isinstance(secret,str) or not isinstance(name,str) or len(secret)>512 or len(name)>100:
+                if (secret is not None and (not isinstance(secret,str) or len(secret)>512)) or not isinstance(name,str) or len(name)>100:
                     await ws.close(code=1008);return
             except (WebSocketDisconnect,ValueError,asyncio.TimeoutError):
                 try: await ws.close(code=1008)

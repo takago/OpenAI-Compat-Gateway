@@ -18,6 +18,14 @@ Developed by TAKAGO LAB, Kanazawa Institute of Technology. Not an official OpenA
 
 See the [Realtime and Voices guide](REALTIME.md) for setup, official Python SDK and Open WebUI examples, and limitations. WebRTC is not supported.
 
+## API Test (administrator)
+
+Use the **API Test** tab to select published models and exercise Chat Completions, Transcriptions / Translations, Speech, Images (generation, editing, variations), Videos (creation, status, content), Embeddings and Realtime without entering an API key. Advanced settings accept additional JSON parameters. Custom endpoints and API key permission tests are out of scope.
+
+The private routes require an administrator session and CSRF token and reuse standard routing. Public `/v1/` authentication is unchanged. Requests appear as Administrator Test in usage statistics. Conversation and generated output are temporary in the browser; video job mapping uses the existing database mechanism.
+
+Multimodal chat uses `image_url`, `input_audio` and `video_url`. Supported media depend on the backend and model. Microphone recordings are converted to mono 16 kHz PCM WAV in the browser. Uploaded WebM files are also converted for STT. Video jobs are polled every two seconds until completion or failure, and completed videos are loaded automatically. Abort stops the browser request, not necessarily upstream generation.
+
 ## Two access modes: Integration and Passthrough
 
 The gateway offers two independent access modes: **Integration Keys** for model-based consolidation of standard OpenAI APIs, and **Passthrough Keys** for transparent access to one selected backend.

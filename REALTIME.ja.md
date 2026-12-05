@@ -69,11 +69,11 @@ Silero VAD： https://github.com/snakers4/silero-vad
 
 ## ブラウザでのテスト対話
 
-管理画面の Realtime タブにある「テスト対話」を押します（`/admin/realtime-test`）．登録済みのモデル・音声を選び，Realtime の利用を許可された統合キーを入力して「会話開始」を押してください．HTTPS とマイク権限が必要です．Chrome / Edge を推奨します．マイク・スピーカーの選択はブラウザの対応状況に依存します．
+管理画面の API Test タブから Realtime を選びます（`/admin/realtime-test` で単独表示も可能）．登録済みのモデル・音声を選び「会話開始」を押してください．APIキーは不要です．HTTPS とマイク権限が必要です．Chrome / Edge を推奨します．マイク・スピーカーの選択はブラウザの対応状況に依存します．
 
 AEC・ノイズ抑制・自動ゲインはブラウザ標準機能を使用し，既定で有効です．マイク入力は AudioWorklet で24 kHz PCM16に変換し，応答PCMはWeb Audioで再生します．発話による割り込み時は再生キューを破棄します．再生位置に応じた正確な履歴復元は未対応です．AECの実際の効果はブラウザ・音響環境に依存します．
 
-ブラウザの WebSocket API は Authorization ヘッダを設定できないため，管理画面専用の `/admin/realtime-test/ws` を使用します．管理者セッション・CSRF・統合キーの全てを検証し，通常の `/v1/realtime` と同じエンジン・権限チェックを使用します．キーはURLやブラウザストレージに保存しません．リバースプロキシでこのパスの WebSocket Upgrade も許可してください．公開APIの仕様は変更していません．
+ブラウザの WebSocket API は Authorization ヘッダを設定できないため，管理画面専用の `/admin/realtime-test/ws` を使用します．管理者セッションとCSRFを検証し，通常の `/v1/realtime` と同じエンジンを使用します．公開APIでは引き続き統合キーが必要です．リバースプロキシでこのパスの WebSocket Upgrade も許可してください．公開APIの仕様は変更していません．
 
 ### Reasoning Effort
 
