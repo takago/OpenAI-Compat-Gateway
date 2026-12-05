@@ -1,6 +1,8 @@
-# Realtime・Voices 開発版（1.3.0-dev）
+# Realtime・Voices 利用ガイド（v1.3.0）
 
-既存の v1.2 系ソースに音声プロファイルとカスケード型の WebSocket Realtime エンジンを追加した開発版です．OpenAI Realtime GA のイベント名に合わせていますが，完全互換ではありません．WebRTC は未実装です．
+[README](README.ja.md) | [English](REALTIME.md)
+
+音声プロファイルとカスケード型の WebSocket Realtime エンジンを提供します．VAD・STT・LLM・TTSを独立したバックエンドと組み合わせて利用できます．OpenAI Realtime GA のイベント名に合わせていますが，完全互換ではありません．WebRTC は未実装です．
 
 ## 更新とセットアップ
 
@@ -37,7 +39,7 @@ sudo systemctl restart openai-compat-gateway
 
 ### Realtime
 
-公開ID（例：`realtime-fast`），公開STTモデル，公開LLMモデル，公開TTSモデル，既定音声を選択します．ASR専用プロファイルではLLMとTTSを両方空欄にします．TTSがPCMを返す際の実際のサンプリング周波数を設定してください（既定24 kHz）．出力は24 kHzのモノラル16-bit little-endian PCMに変換します．VADは32msフレームで処理します．
+公開ID（例：`realtime-fast`），公開STTモデル，公開LLMモデル，公開TTSモデル，既定音声を選択します．ASR専用プロファイルではLLMとTTSを両方空欄にします．TTSがPCMを返す際の実際のサンプリング周波数を設定してください（既定24 kHz．Irodoriなどで実際に48 kHz PCMが返る場合は48000を指定します）．出力は24 kHzのモノラル16-bit little-endian PCMに変換します．VADは32msフレームで処理します．
 
 APIキーの「WS /v1/realtime」を有効にし，利用する公開RealtimeモデルIDを許可します．仮想モデルへのアクセス許可によって，管理者が構成したSTT・LLM・TTSをそのセッションから呼び出せます．個々のバックエンドへの直接アクセス権を追加する必要はありません．既存の全モデル・全エンドポイント許可キーは新しい仮想モデルにもアクセスできます．
 
@@ -55,10 +57,10 @@ ASR専用は `?intent=transcription` で接続できます（許可済みASR専�
 
 ## 制約・検証範囲
 
-- OpenAI Realtime GA の基本イベントのサブセットを実装．WebRTC・client_secrets・SIP・semantic VADは未実装．ツール呼び出しはdev5以降で基本対応．公式SDKによるテキスト対話は利用者環境で確認済み（全機能の結合試験は未実施）．
+- OpenAI Realtime GA の基本イベントのサブセットを実装．WebRTC・client_secrets・SIP・semantic VADは未実装．ツール呼び出しは基本対応．公式Python SDKによるテキスト対話，管理画面の音声対話，Open WebUIによる音声通話は利用者環境で確認済みです（全機能の結合試験は未実施）．
 - STTは発話終了後の認識，TTSは文単位のHTTPレスポンスを受信してから音声チャンクを配信します．LLMストリーミングと文単位のTTSを非同期に重ねます．TTSバックエンドからの真の逐次PCM受信は未対応です．
 - 応答中断はゲートウェイの処理タスクをキャンセルします．上流の推論停止はバックエンド次第です．音声の正確な再生済み部分の履歴復元は未対応で，truncateは対象の会話項目を取り除きます．
-- 音声のサンプリング周波数・ONNXモデル・実機応答遅延・複数ユーザ同時負荷は運用環境で確認が必要です．本開発版をそのままインターネットに公開することは推奨しません．
+- 音声のサンプリング周波数・ONNXモデル・実機応答遅延・複数ユーザ同時負荷は運用環境で確認が必要です．公開運用前にアクセス制限と負荷・セキュリティの検証を行ってください．
 - 模擬HTTPバックエンドを用いたWebSocket接続・ASR・LLMストリーム・TTS・音声ID変換・アクセス制御をテストしました．元のZIPの時点で失敗する2件（Irodori/Kokoroの旧統合キー独自APIテスト）は変更していません．
 
 公式仕様： https://developers.openai.com/api/docs/guides/realtime
@@ -78,13 +80,114 @@ AEC・ノイズ抑制・自動ゲインはブラウザ標準機能を使用し�
 Realtimeモデルの編集画面で `auto`，`none`，`low`，`medium`，`high` を選択できます．`auto`（既定値）では `reasoning_effort` 自体を送信せず，バックエンドの既定動作に任せます．それ以外はLLMへの `/v1/chat/completions` に `reasoning_effort` を渡します．音声対話にはまず `none` を推奨します．対応値と実際の思考停止の可否はバックエンド・モデルに依存します．旧版の未指定および廃止した `minimal`，`xhigh`，`max` は `auto` として扱います．設定変更後は新しいセッションを開始してください．
 
 
-## dev5：Function Calling（開発版）
+## Function Calling
 
-`session.update` または `response.create` の `tools` と `tool_choice` を Chat Completions に変換します．関数引数の delta/done と function_call 出力項目を配信し，`conversation.item.create` の `function_call_output` を受け付けます．関数はクライアント側で実行し，結果送信後に `response.create` を送ります．LLM側のツール呼び出し対応が必要です．Open WebUI実機との互換性は未検証です．WebRTC，MCP，任意のresponse.input，正確な再生位置による履歴切り詰めは対象外です．
+`session.update` または `response.create` の `tools` と `tool_choice` を Chat Completions に変換します．関数引数の delta/done と function_call 出力項目を配信し，`conversation.item.create` の `function_call_output` を受け付けます．関数はクライアント側で実行し，結果送信後に `response.create` を送ります．LLM側のツール呼び出し対応が必要です．Open WebUIからの音声通話は利用者環境で確認済みです．個別ツールの実行や全イベントの互換性までは確認していません．WebRTC，MCP，任意のresponse.input，正確な再生位置による履歴切り詰めは対象外です．
 
 
-## dev6：チャットテンプレート互換性
+## チャットテンプレート互換性とログ
 
 RealtimeからLLMへ送信する際，セッションのinstructionsと会話履歴のsystemメッセージを出現順に結合し，単一の先頭systemメッセージに正規化します．user・assistant・toolの相対順序とセッション内の元の履歴は変更しません．途中で追加されたsystem指示の位置はLLMへの送信時に失われます．通常のChat Completionsの中継処理には適用しません．
 
 上流STT・LLM・TTSのHTTPエラーは処理名とステータスをログ出力します．詳細調査時のみサービス環境変数 `REALTIME_LOG_UPSTREAM_ERRORS=1` を設定すると，上流のエラー本文の先頭最大1000文字を追加出力します．エラー本文に会話内容等が含まれる可能性があるため，通常は無効にしてください．
+
+
+## Apache経由の接続
+
+通常のHTTP APIが動作するにもかかわらずRealtimeだけが接続できない場合は，WebSocket Upgradeの転送を確認してください．Apache 2.4.47以降で，別のHTTPSリバースプロキシ（例：18765番ポート）を経由する構成では，既存のVirtualHost内の設定を次のように変更できます．
+
+```apache
+SSLProxyEngine On
+ProxyPreserveHost On
+ProxyPass        /v1/ https://127.0.0.1:18765/v1/ upgrade=websocket
+ProxyPassReverse /v1/ https://127.0.0.1:18765/v1/
+```
+
+```bash
+sudo apache2ctl configtest
+sudo systemctl reload apache2
+```
+
+18765番は構成例です．既存の転送先とTLS検証設定を維持してください．管理画面も同じプロキシで公開する場合は `/admin/realtime-test/ws` のUpgradeも許可します．この変更によって443番ポート経由で通常のHTTP APIとRealtimeを共通のベースURLで利用できることを確認しました．
+
+## Open WebUIから利用する
+
+Open WebUIの音声設定で通話モードをリアルタイム，プロバイダーをOpenAI / OpenAI互換とします（表示名はバージョンに依存します）．
+
+| 項目 | 設定例 |
+|---|---|
+| APIベースURL | `https://ai.example.com/v1` |
+| APIキー | Realtimeを許可した統合キー |
+| 音声モデル | `realtime-fast`（公開RealtimeモデルID） |
+| ボイス | `sakura-calm`（公開音声ID） |
+| 入力音声の文字起こしモデル | Realtimeに登録した公開STTモデルID |
+
+音声モデル欄にはTTSモデルIDではなくRealtimeモデルIDを指定します．内部LLMがFunction Callingに対応している必要があります．vLLMでは使用モデルに対応するツールパーサーと自動ツール選択の設定を確認してください．
+
+## 公式Python SDKからテキスト対話
+
+```bash
+pip install -U 'openai[realtime]'
+export GATEWAY_API_KEY='your-key'
+```
+
+```python
+import asyncio
+import os
+from openai import AsyncOpenAI
+
+client = AsyncOpenAI(
+    base_url="https://ai.example.com/v1",
+    api_key=os.environ["GATEWAY_API_KEY"],
+)
+
+async def main():
+    async with client.realtime.connect(model="realtime-fast") as conn:
+        await conn.session.update(session={
+            "type": "realtime",
+            "output_modalities": ["text"],
+            "instructions": "日本語で簡潔に回答してください．",
+        })
+        while True:
+            text = await asyncio.to_thread(input, "User > ")
+            if text.strip() == "/exit":
+                break
+            if not text.strip():
+                continue
+            await conn.conversation.item.create(item={
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+            })
+            await conn.response.create()
+            print("AI > ", end="", flush=True)
+            async for event in conn:
+                if event.type == "response.output_text.delta":
+                    print(event.delta, end="", flush=True)
+                elif event.type == "response.done":
+                    print()
+                    break
+                elif event.type == "error":
+                    print(event)
+                    return
+
+asyncio.run(main())
+```
+
+URL・モデルIDは実環境に合わせて変更します．会話履歴は接続中のセッションに保持され，切断後に自動復元されるわけではありません．
+
+## トラブルシューティング
+
+```bash
+sudo journalctl -u openai-compat-gateway -f
+```
+
+| 症状 | 確認事項 |
+|---|---|
+| WebSocket HTTP 403 | 統合キー，Realtime権限，公開モデルID |
+| HTTP APIは動くがRealtimeが接続できない | リバースプロキシのUpgrade設定 |
+| Provider rejected voice configuration | Realtimeモデル・音声・セッション設定・対応イベント |
+| Voice provider rejected a request | 上流STT・LLM・TTSのHTTPエラーとログ |
+| System message must be at the beginning | Realtimeのsystem正規化が入った版を使用しているか |
+| 声の高さや速度がおかしい | TTS PCMサンプルレートが実出力と一致するか |
+| AI自身の音声で割り込む | ブラウザAEC，ヘッドホン，またはAEC付き音声デバイス |
+| 応答が遅い | Reasoning Effort，VAD無音時間，バックエンドの応答速度 |

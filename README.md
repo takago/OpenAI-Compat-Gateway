@@ -2,11 +2,21 @@
 
 **OpenAI-Compat-Gateway is a lightweight, self-hosted API access-management gateway for OpenAI-compatible APIs and their provider-specific extensions.** It combines multiple AI servers behind one URL while controlling client access through API keys.
 
-It supports two complementary modes: **Integration** consolidates standard OpenAI endpoints across backends by model ID; **Passthrough** securely routes `/v1/` HTTP requests to one selected backend without requiring the gateway to recognize its custom endpoints. This architecture works with vLLM, SGLang, Irodori-TTS-Server, Kokoro-FastAPI, and other compatible backends. Backends, published models, API keys, and usage statistics are managed from a web dashboard.
+It supports two complementary modes: **Integration** consolidates standard OpenAI endpoints across backends by model ID; **Passthrough** securely routes `/v1/` HTTP requests to one selected backend without requiring the gateway to recognize its custom endpoints. This architecture works with vLLM, SGLang, Irodori-TTS-Server, Kokoro-FastAPI, and other compatible backends. Backends, published models, voice and Realtime profiles, API keys, and usage statistics are managed from a web dashboard.
 
 [日本語版 README](README.ja.md)
 
 Developed by TAKAGO LAB, Kanazawa Institute of Technology. Not an official OpenAI product.
+
+
+## Features
+
+- Integration of OpenAI-compatible backends, public model IDs, and API key access control.
+- **Voice profiles (Voices):** map public voice IDs to upstream voice IDs and configure extra synthesis parameters, shared by standard TTS and Realtime.
+- **Realtime API (WebSocket):** virtual models combining VAD, STT, LLM and TTS for voice conversations, text conversations and transcription, with basic function calling.
+- Browser-based test conversations with built-in browser AEC, and bilingual administration.
+
+See the [Realtime and Voices guide](REALTIME.md) for setup, official Python SDK and Open WebUI examples, and limitations. WebRTC is not supported.
 
 ## Two access modes: Integration and Passthrough
 
@@ -54,6 +64,22 @@ ai.example.com {
 ```
 
 The API base URL is then `https://ai.example.com/v1`.
+
+### Apache reverse proxy
+
+With Apache 2.4.47 or later, add `upgrade=websocket` to the existing proxy rule to expose Realtime and HTTP APIs at the same base URL. This example targets the default gateway HTTP port; preserve your existing upstream address if different.
+
+```apache
+ProxyPass        /v1/ http://127.0.0.1:8765/v1/ upgrade=websocket
+ProxyPassReverse /v1/ http://127.0.0.1:8765/v1/
+```
+
+```bash
+sudo apache2ctl configtest
+sudo systemctl reload apache2
+```
+
+If exposing the admin test page through the same proxy, allow WebSocket Upgrade for its `/admin/` path as well. See the [guide](REALTIME.md) for an HTTPS upstream example.
 
 ## Initial setup
 
@@ -141,7 +167,7 @@ sudo journalctl -u openai-compat-gateway -f
 ### Security notes
 
 - **A Passthrough Key grants broad access to the assigned backend's `/v1/` API**, including mutating operations such as voice deletion or backend-specific administration APIs exposed under `/v1/`. The gateway does not selectively authorize individual passthrough endpoints. Give these keys only to trusted clients.
-- HTTP APIs under `/v1/` are supported; WebSockets are not.
+- Passthrough Keys support HTTP APIs under `/v1/` only, not WebSockets. Integration Keys support the gateway’s `/v1/realtime` WebSocket endpoint.
 - Request bodies are limited to 256 MiB by default; responses support streaming.
 - Protect the admin dashboard with HTTPS and access restrictions. Upstream credentials are stored in SQLite without encryption at rest.
 - Automated tests use mock upstreams. Validate real Irodori/Kokoro interoperability separately.
@@ -157,8 +183,3 @@ MIT License. Copyright (c) 2026 TAKAGO LAB.
 ## Administration interface language
 
 The admin interface supports **English and Japanese**. On first visit, it follows your browser's preferred language. Use the **JA / EN** control at the top right to switch at any time. Your choice is saved in the browser, and it does not change API behavior or stored configuration.
-
-
-## Realtime and Voices (development preview)
-
-See [REALTIME.ja.md](REALTIME.ja.md) for setup and limitations. This preview implements a WebSocket GA subset, not full Realtime compatibility.

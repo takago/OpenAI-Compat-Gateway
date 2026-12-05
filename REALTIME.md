@@ -1,0 +1,176 @@
+# Realtime and Voices guide (v1.3.0)
+
+[README](README.md) | [日本語](REALTIME.ja.md)
+
+The gateway provides a cascade-based Realtime engine, combining independently deployed STT, LLM and TTS services with server-side voice activity detection (VAD). It implements a subset of the OpenAI Realtime GA WebSocket protocol, not full compatibility.
+
+## Installation and setup
+
+Back up the SQLite database using the administration dashboard before upgrading. The installer preserves the existing database. Install optional Realtime dependencies and the Silero VAD model:
+
+```bash
+sudo ./install.sh
+sudo /opt/openai-compat-gateway/.venv/bin/pip install -r /opt/openai-compat-gateway/requirements-realtime.txt
+curl -fL https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx -o silero_vad.onnx
+sudo install -m 0644 silero_vad.onnx /opt/openai-compat-gateway/silero_vad.onnx
+sudo systemctl restart openai-compat-gateway
+```
+
+Verify the downloaded model before installation. Use the standard 8/16 kHz ONNX model with `state` and `sr` inputs. The model is not bundled. Set `GATEWAY_VAD_MODEL` in a systemd service override to use another path. ONNX Runtime is unnecessary for manual audio commits with VAD disabled; ordinary HTTP proxying does not require these ML libraries.
+
+## Voices
+
+Register and publish a TTS model supporting `POST /v1/audio/speech` first. In the Voices tab, register a public voice ID (e.g. `sakura-calm`), published TTS model (`irodori-tts`), upstream voice ID (`voice_001`), and optional extra JSON parameters:
+
+```json
+{"irodori":{"caption":"Speak gently and calmly."}}
+```
+
+Use the public voice ID with an Integration Key in `/v1/audio/speech` or Realtime. Multiple public voices can share an upstream voice with different synthesis parameters. Unregistered voice IDs are passed through unchanged; a registered voice belonging to a different TTS model is rejected. Explicit request fields override profile defaults at the top level. Passthrough Keys do not perform voice rewriting.
+
+## Realtime profiles
+
+Register published STT, LLM and TTS models supporting `/v1/audio/transcriptions`, `/v1/chat/completions` and `/v1/audio/speech`, respectively. In the Realtime tab, create a public virtual model ID such as `realtime-fast`, select these three models and a default voice, and configure VAD.
+
+- For transcription-only profiles, leave both LLM and TTS empty.
+- Set the TTS PCM sample rate to the actual upstream rate (default 24000; use 48000 if the server returns 48 kHz PCM). Realtime output is converted to 24 kHz mono signed 16-bit little-endian PCM.
+- Reasoning Effort: `auto`, `none`, `low`, `medium`, `high`. `auto` omits `reasoning_effort`; all other choices send the corresponding value to the LLM. Start with `none` for voice conversations if supported. Legacy empty, `minimal`, `xhigh` and `max` settings are treated as `auto`. Start a new session after changing a profile.
+- Grant the Integration Key `WS /v1/realtime` and the public Realtime model ID. The virtual model authorizes its configured upstreams without separate direct-access permissions. Existing all-model/all-endpoint keys can access new Realtime profiles.
+
+## WebSocket protocol
+
+Connect to `wss://ai.example.com/v1/realtime?model=realtime-fast` with `Authorization: Bearer <integration-key>`. Passthrough Keys support HTTP only.
+
+```json
+{"type":"session.update","session":{"type":"realtime","instructions":"Answer concisely.","audio":{"output":{"voice":"sakura-calm"}}}}
+```
+
+Send base64-encoded 24 kHz mono PCM16 via `input_audio_buffer.append`. The server runs VAD in 32 ms frames. Set `session.audio.input.turn_detection` to `null` for manual commits; send `input_audio_buffer.commit` and `response.create` for a conversation response. Audio is delivered in `response.output_audio.delta`; synthesis text is delivered in `response.output_audio_transcript.delta`. Clients must stop and discard queued playback on interruptions. AEC is the responsibility of the client or audio hardware.
+
+For transcription-only connections use `?intent=transcription` if exactly one authorized transcription profile exists, or `?intent=transcription&model=<ID>` to select one explicitly. Results arrive as `conversation.item.input_audio_transcription.completed`. Recognition runs after each speech segment; partial transcription while speaking is not implemented.
+
+## Browser test conversation
+
+Open the Realtime tab in the administration dashboard and click the test conversation button (`/admin/realtime-test`). Select a model and voice, enter an authorized Integration Key and start the conversation. HTTPS (or a browser-trusted local secure context) and microphone permission are required. Chrome or Edge is recommended.
+
+Browser-native AEC, noise suppression and automatic gain control are enabled by default. AudioWorklet converts microphone input to 24 kHz PCM16, and Web Audio handles playback. Device selection and AEC effectiveness depend on the browser and acoustic environment.
+
+The private `/admin/realtime-test/ws` endpoint validates the administrator session, CSRF token and Integration Key, and uses the same Realtime engine as the public endpoint. The key is not stored in the URL or browser storage. Enable WebSocket Upgrade for this admin path if using a reverse proxy.
+
+## Apache reverse proxy
+
+Apache 2.4.47 or later supports WebSocket Upgrade through `mod_proxy_http`. For a deployment already forwarding to an HTTPS reverse proxy on port 18765, add `upgrade=websocket` to the existing rule in the TLS virtual host:
+
+```apache
+SSLProxyEngine On
+ProxyPreserveHost On
+ProxyPass        /v1/ https://127.0.0.1:18765/v1/ upgrade=websocket
+ProxyPassReverse /v1/ https://127.0.0.1:18765/v1/
+```
+
+```bash
+sudo apache2ctl configtest
+sudo systemctl reload apache2
+```
+
+The upstream port is an example, not a gateway default. Preserve existing TLS verification settings and the upstream address. If proxying directly to the default gateway, use `http://127.0.0.1:8765/v1/` instead. Allow Upgrade on the admin test path separately when needed. HTTP APIs and Realtime were verified at the same HTTPS base URL in the deployment described above.
+
+## Open WebUI
+
+In audio settings, select Realtime call mode and the OpenAI / OpenAI-compatible provider (labels vary by version).
+
+| Setting | Example |
+|---|---|
+| API base URL | `https://ai.example.com/v1` |
+| API key | Integration Key authorized for Realtime |
+| Voice model | `realtime-fast` (public Realtime profile ID) |
+| Voice | `sakura-calm` (public voice ID) |
+| Input transcription model | Published STT model used in the Realtime profile |
+
+Use the virtual Realtime model ID, not the TTS model ID. The LLM must support function calling for Open WebUI's tool-based conversation flow. Configure the appropriate tool parser and automatic tool choice on vLLM where required. Voice calls have been verified with Open WebUI in the user's deployment; individual tool workflows and full event compatibility have not been exhaustively tested.
+
+## Official Python SDK: interactive text chat
+
+```bash
+pip install -U 'openai[realtime]'
+export GATEWAY_API_KEY='your-key'
+```
+
+```python
+import asyncio
+import os
+from openai import AsyncOpenAI
+
+client = AsyncOpenAI(
+    base_url="https://ai.example.com/v1",
+    api_key=os.environ["GATEWAY_API_KEY"],
+)
+
+async def main():
+    async with client.realtime.connect(model="realtime-fast") as conn:
+        await conn.session.update(session={
+            "type": "realtime",
+            "output_modalities": ["text"],
+            "instructions": "Answer concisely.",
+        })
+        while True:
+            text = await asyncio.to_thread(input, "User > ")
+            if text.strip() == "/exit":
+                break
+            if not text.strip():
+                continue
+            await conn.conversation.item.create(item={
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+            })
+            await conn.response.create()
+            print("AI > ", end="", flush=True)
+            async for event in conn:
+                if event.type == "response.output_text.delta":
+                    print(event.delta, end="", flush=True)
+                elif event.type == "response.done":
+                    print()
+                    break
+                elif event.type == "error":
+                    print(event)
+                    return
+
+asyncio.run(main())
+```
+
+Replace the URL and model ID. Conversation history is session-local and is not automatically restored after disconnecting. This example waits for each response; it is not an interruptible keyboard client.
+
+## Function calling and chat template compatibility
+
+The engine converts function `tools` and `tool_choice` from `session.update` or `response.create` to Chat Completions parameters. It emits function call items and argument delta/done events. Execute functions on the client, submit `function_call_output` using `conversation.item.create`, then send `response.create`. Upstream LLM tool support is required.
+
+Before sending an LLM request, the engine combines session instructions and system messages in encounter order into one leading system message. Other roles retain their relative order and the original session history remains unchanged. The original positions of later system instructions are lost in the upstream request. This normalization does not apply to ordinary Chat Completions passthrough/integration requests.
+
+## Troubleshooting
+
+```bash
+sudo journalctl -u openai-compat-gateway -f
+```
+
+| Symptom | Check |
+|---|---|
+| WebSocket HTTP 403 | Integration Key, Realtime permission, public model ID |
+| HTTP works but Realtime fails | Proxy WebSocket Upgrade configuration |
+| Provider rejected voice configuration | Model, voice, session settings and supported events |
+| Voice provider rejected a request | Upstream STT/LLM/TTS HTTP errors |
+| System message must be at the beginning | Use a version with Realtime system-message normalization |
+| Incorrect voice pitch or speed | Actual upstream PCM sample rate |
+| AI interrupts itself | Browser AEC, headphones or AEC-enabled audio hardware |
+| Slow responses | Reasoning Effort, VAD silence duration and backend latency |
+
+Upstream HTTP errors are logged by stage and status code. For diagnosis only, set `REALTIME_LOG_UPSTREAM_ERRORS=1` to log up to the first 1000 characters of the upstream error body. Disable normally because error bodies may contain conversation data.
+
+## Scope and limitations
+
+- WebSocket GA subset only; WebRTC, client secrets, SIP, semantic VAD, MCP and arbitrary `response.input` are not implemented.
+- STT runs after speech segments. LLM streaming overlaps sentence-level TTS, but the complete upstream audio response for each sentence is received before its chunks are sent. True streaming PCM from the TTS backend is not implemented.
+- Cancellation stops gateway tasks; stopping upstream inference depends on the backend. `conversation.item.truncate` removes the entire item rather than reconstructing exactly the played portion.
+- Official SDK text conversation, browser test conversation and Open WebUI voice calls have been reported working in the user's deployment. Mock tests cover basic connection, STT, LLM, TTS, voice mapping, authorization and function calling. Two pre-existing tests for old Irodori/Kokoro custom endpoints via Integration Keys remain failing in the dev6 baseline. This documentation update does not rerun the tests.
+- Actual sample rates, VAD models, response latency, concurrent-user capacity and security should be validated in each deployment before public exposure.
+
+References: [OpenAI Realtime guide](https://developers.openai.com/api/docs/guides/realtime) · [Silero VAD](https://github.com/snakers4/silero-vad)

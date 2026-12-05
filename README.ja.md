@@ -2,11 +2,21 @@
 
 **OpenAI-Compat-Gatewayは，OpenAI互換APIとその派生・拡張APIを統合し，アクセスを管理する軽量なセルフホスト型APIゲートウェイです．** 複数のAIサーバを1つのURLにまとめ，APIキーによってクライアントごとのアクセスを制御します．
 
-**統合（Integration）** は，OpenAI標準APIを複数のバックエンドにまたがってモデル単位で提供します．**パススルー（Passthrough）** は，指定した1台のバックエンドへ `/v1/` 以下のHTTPリクエストを透過中継します．vLLM，SGLang，Irodori-TTS-Server，Kokoro-FastAPIなどに対応する汎用的な構成で，バックエンド，公開モデル，APIキー，利用状況をWeb管理画面から管理できます．
+**統合（Integration）** は，OpenAI標準APIを複数のバックエンドにまたがってモデル単位で提供します．**パススルー（Passthrough）** は，指定した1台のバックエンドへ `/v1/` 以下のHTTPリクエストを透過中継します．vLLM，SGLang，Irodori-TTS-Server，Kokoro-FastAPIなどに対応する汎用的な構成で，バックエンド，公開モデル，音声・Realtimeプロファイル，APIキー，利用状況をWeb管理画面から管理できます．
 
 [English README](README.md)
 
 金沢工業大学 TAKAGO LABによる開発プロジェクトです．OpenAI公式の製品ではありません．
+
+
+## 主な機能
+
+- 複数のOpenAI互換バックエンドの統合，公開モデルIDの管理，APIキーによるアクセス制御．
+- **音声プロファイル（Voices）**：公開音声IDとバックエンド音声IDの対応付け，発声スタイル等の追加パラメータの管理．通常のTTSとRealtimeで共通利用できます．
+- **Realtime API（WebSocket版）**：VAD・STT・LLM・TTSを組み合わせた仮想モデルによる音声対話，テキスト対話，音声認識．Function Callingの基本機能にも対応します．
+- ブラウザ内蔵AECを利用するテスト対話画面と，日本語・英語の管理画面．
+
+Realtimeのセットアップ，公式Python SDKおよびOpen WebUIからの利用方法，対応範囲は [Realtime・Voices利用ガイド](REALTIME.ja.md) を参照してください．WebRTCは未対応です．
 
 ## 2つのアクセス方式：統合とパススルー
 
@@ -54,6 +64,22 @@ ai.example.com {
 ```
 
 この場合，クライアントのAPIベースURLは `https://ai.example.com/v1` です．
+
+### Apacheで公開する場合
+
+Apache 2.4.47以降では，既存のHTTPプロキシ設定に `upgrade=websocket` を追加すると，同一URLでRealtimeも利用できます．次はゲートウェイの既定HTTPポートへ直接転送する例です．既存の転送先がある場合は維持してください．
+
+```apache
+ProxyPass        /v1/ http://127.0.0.1:8765/v1/ upgrade=websocket
+ProxyPassReverse /v1/ http://127.0.0.1:8765/v1/
+```
+
+```bash
+sudo apache2ctl configtest
+sudo systemctl reload apache2
+```
+
+管理画面のテスト対話を同じプロキシで公開する場合は `/admin/` 側もWebSocket Upgradeを許可してください．HTTPS上流を経由する構成例は[利用ガイド](REALTIME.ja.md)に記載しています．
 
 ## 初期設定
 
@@ -141,7 +167,7 @@ sudo journalctl -u openai-compat-gateway -f
 ### セキュリティ上の注意
 
 - **パススルーキーは指定バックエンドの `/v1/` 以下に広くアクセスできます．** Voiceの削除や，`/v1/` 以下に用意されたバックエンド固有の管理APIなども対象となり得ます．ゲートウェイはパススルー先の個別APIごとの許可・拒否を設定しないため，信頼できるクライアントにのみ渡してください．
-- パススルーキーによる転送対象は `/v1/` 以下のHTTP APIです．WebSocketには対応しません．
+- パススルーキーによる転送対象は `/v1/` 以下のHTTP APIです．WebSocketは対象外です．統合キーではゲートウェイの `/v1/realtime` を利用できます．
 - リクエスト本文は既定で最大256 MiBです．転送前にサイズを確認し，レスポンスはストリーミング処理します．
 - 管理画面の外部公開時はHTTPSとアクセス制限を利用してください．上流の認証情報はSQLiteへ保存されますが，保存時の暗号化は行いません．
 - 自動テストはモック環境で実行されています．Irodori・Kokoroの実サーバとの動作確認は別途必要です．
@@ -157,8 +183,3 @@ MIT License．Copyright (c) 2026 TAKAGO LAB．
 ## 管理画面の表示言語
 
 管理画面は**日本語と英語**に対応しています．初回はブラウザの優先言語に合わせて表示し，右上の **JA / EN** でいつでも切り替えられます．選択した言語はブラウザに保存されます．APIの動作や登録情報は変更されません．
-
-
-## Realtime・Voices（開発版）
-
-新機能の設定と制約は [REALTIME.ja.md](REALTIME.ja.md) を参照してください．
