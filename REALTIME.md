@@ -168,7 +168,7 @@ Upstream HTTP errors are logged by stage and status code. For diagnosis only, se
 ## Scope and limitations
 
 - WebSocket GA subset only; WebRTC, client secrets, SIP, semantic VAD, MCP and arbitrary `response.input` are not implemented.
-- STT runs after speech segments. LLM streaming overlaps sentence-level TTS, but the complete upstream audio response for each sentence is received before its chunks are sent. True streaming PCM from the TTS backend is not implemented.
+- STT runs after speech segments. LLM streaming overlaps sentence-level TTS, but the complete upstream audio response for each sentence is received before its chunks are sent. TTS is triggered by sentence-ending punctuation (`。．！？!?`), not commas, newlines, or a fixed character count. Any unfinished text is synthesized when LLM generation ends. True streaming PCM from the TTS backend is not implemented.
 - Cancellation stops gateway tasks; stopping upstream inference depends on the backend. `conversation.item.truncate` removes the entire item rather than reconstructing exactly the played portion.
 - Official SDK text conversation, browser test conversation and Open WebUI voice calls have been reported working in the user's deployment. Mock tests cover basic connection, STT, LLM, TTS, voice mapping, authorization and function calling. Two pre-existing tests for old Irodori/Kokoro custom endpoints via Integration Keys remain failing in the dev6 baseline. This documentation update does not rerun the tests.
 - Actual sample rates, VAD models, response latency, concurrent-user capacity and security should be validated in each deployment before public exposure.

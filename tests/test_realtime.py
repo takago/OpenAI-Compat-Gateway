@@ -12,6 +12,10 @@ def test_voice_and_realtime(tmp_path, monkeypatch):
     from gateway import create_app
     app=create_app()
     calls=[]
+    spoken=[]
+    long_sentence='長い文章'*30+'，途中で改行しても\n続きます．'
+    chunks=['いらっしゃい','ませ．今日は','いかがですか？次の文です！',long_sentence[:-1],long_sentence[-1:]+'最後の文']
+    expected=['いらっしゃいませ．','今日はいかがですか？','次の文です！',long_sentence,'最後の文']
     def upstream(req):
         calls.append(req)
         if req.url.path.endswith('/audio/transcriptions'):
@@ -19,9 +23,10 @@ def test_voice_and_realtime(tmp_path, monkeypatch):
             return httpx.Response(200,json={'text':'こんにちは'})
         if req.url.path.endswith('/chat/completions'):
             body=json.loads(req.content); assert body['reasoning_effort']=='none'; assert body['model']=='real-llm'; assert body['messages'][-1]['content']=='こんにちは'
-            return httpx.Response(200,text='data: '+json.dumps({'choices':[{'delta':{'content':'こんにちは。'}}]},ensure_ascii=False)+'\n\ndata: [DONE]\n\n')
+            return httpx.Response(200,text=''.join('data: '+json.dumps({'choices':[{'delta':{'content':chunk}}]},ensure_ascii=False)+'\n\n' for chunk in chunks)+'data: [DONE]\n\n')
         if req.url.path.endswith('/audio/speech'):
             body=json.loads(req.content); assert body['voice']=='original'; assert body['irodori']['caption']=='穏やか'; assert body['model']=='real-tts'
+            spoken.append(body['input'])
             return httpx.Response(200,content=b'\x00\x00'*2400,headers={'content-type':'application/octet-stream'})
         raise AssertionError(req.url)
     with TestClient(app) as c:
@@ -56,6 +61,8 @@ def test_voice_and_realtime(tmp_path, monkeypatch):
                     assert event['response']['status']=='completed',event; break
                 assert event['type']!='error',event
             assert 'response.output_audio.delta' in types
+            assert spoken == ['test'] + expected
+            assert event['response']['output'][0]['content'][0]['transcript'] == ''.join(chunks)
         restricted=c.post('/admin/api/keys',headers=adm,json={'name':'denied','capabilities':['audio_speech'],'models':['*']}).json()['key']
         from starlette.websockets import WebSocketDisconnect
         import pytest
@@ -160,3 +167,11 @@ def test_upstream_error_logging(monkeypatch, caplog):
                 assert 'LLM HTTP 400' in caplog.text
                 assert ('System message must be at the beginning.' in caplog.text)==(enabled=='1')
     asyncio.run(run())
+
+
+def test_split_speech_sentences():
+    from realtime import split_speech_sentences
+    assert split_speech_sentences('一文目。二文目．三文目！？残り') == (['一文目。','二文目．','三文目！？'],'残り')
+    assert split_speech_sentences('改行\n読点，と長文' * 30) == ([], '改行\n読点，と長文' * 30)
+    assert split_speech_sentences('Yes! OK? 続き') == (['Yes!', ' OK?'], ' 続き')
+    assert split_speech_sentences('') == ([], '')

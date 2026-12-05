@@ -1,11 +1,22 @@
 """Local cascade Realtime engine. PCM16 mono 24 kHz; GA event subset."""
-import asyncio, base64, binascii, copy, io, json, logging, os, time, uuid, wave
+import asyncio, base64, binascii, copy, io, json, logging, os, re, time, uuid, wave
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 
 LOG = logging.getLogger('compat_gateway.realtime')
 
 CAP = 'WS /v1/realtime'
 REASONING_EFFORTS = ('auto', 'none', 'low', 'medium', 'high')
+
+def split_speech_sentences(buffer):
+    """Return complete sentences and keep the unfinished suffix verbatim."""
+    sentences = []
+    start = 0
+    for match in re.finditer(r'[。．！？!?]+', buffer):
+        end = match.end()
+        sentences.append(buffer[start:end])
+        start = end
+    return sentences, buffer[start:]
+
 
 def stored_effort(value):
     return value if value in REASONING_EFFORTS else 'auto'
@@ -334,7 +345,9 @@ class Session:
                             if mode=='text': await self.event('response.output_text.delta',**common,delta=delta)
                             else:
                                 buf+=delta
-                                if any(c in delta for c in '。．！？!?\n') or len(buf)>=100: await queue.put(buf); buf=''
+                                sentences, buf = split_speech_sentences(buf)
+                                for sentence in sentences:
+                                    await queue.put(sentence)
                         for tc in d.get('tool_calls') or []:
                             idx=tc.get('index',0); fn=tc.get('function') or {}
                             if idx not in calls:
