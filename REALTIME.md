@@ -174,3 +174,7 @@ Upstream HTTP errors are logged by stage and status code. For diagnosis only, se
 - Actual sample rates, VAD models, response latency, concurrent-user capacity and security should be validated in each deployment before public exposure.
 
 References: [OpenAI Realtime guide](https://developers.openai.com/api/docs/guides/realtime) · [Silero VAD](https://github.com/snakers4/silero-vad)
+
+### Diagnosing consecutive speech turns
+
+Set `Environment="REALTIME_DEBUG=1"` in the systemd service override and restart the service. Inspect `journalctl -u openai-compat-gateway -f` for event types, IDs and response state. Audio chunks and conversation text are excluded. Disable this setting after diagnosis.

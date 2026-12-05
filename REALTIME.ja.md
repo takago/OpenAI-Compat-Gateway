@@ -191,3 +191,7 @@ sudo journalctl -u openai-compat-gateway -f
 | 声の高さや速度がおかしい | TTS PCMサンプルレートが実出力と一致するか |
 | AI自身の音声で割り込む | ブラウザAEC，ヘッドホン，またはAEC付き音声デバイス |
 | 応答が遅い | Reasoning Effort，VAD無音時間，バックエンドの応答速度 |
+
+### 連続発話の診断
+
+Open WebUI等で通話が終了する場合は，systemdサービスのオーバーライドに `Environment="REALTIME_DEBUG=1"` を設定して再起動し，`journalctl -u openai-compat-gateway -f` を確認してください．イベント種別，関連ID，応答状態を記録します．音声チャンクや会話本文は記録しません．診断後は設定を解除してください．

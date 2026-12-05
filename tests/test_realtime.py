@@ -175,3 +175,51 @@ def test_split_speech_sentences():
     assert split_speech_sentences('改行\n読点，と長文' * 30) == ([], '改行\n読点，と長文' * 30)
     assert split_speech_sentences('Yes! OK? 続き') == (['Yes!', ' OK?'], ' 続き')
     assert split_speech_sentences('') == ([], '')
+
+
+def test_concurrent_cancellation_and_new_response():
+    import asyncio
+    from types import SimpleNamespace
+    async def run():
+        events=[]; entered=asyncio.Event(); release=asyncio.Event()
+        async def send(e):
+            events.append(e)
+            if e['type']=='response.output_item.done' and not entered.is_set():
+                entered.set(); await release.wait()
+        class SlowStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+                await asyncio.sleep(60)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r:httpx.Response(200,stream=SlowStream()))) as client:
+            s=Session(SimpleNamespace(state=SimpleNamespace(client=client)),None,None,dict(id='rt',llm='llm',tts='tts',stt='stt',voice='v',threshold=.5,silence_ms=400,prefix_ms=300),send)
+            s.upstream=lambda *args:('http://llm/v1','llm',{})
+            s.config['output_modalities']=['text']
+            await s.start_response()
+            while not any(e['type']=='response.output_text.delta' for e in events): await asyncio.sleep(0)
+            old=s.task
+            c=asyncio.create_task(s.cancel()); await entered.wait()
+            s.turn=2
+            n=asyncio.create_task(s.start_response(turn=2)); c2=asyncio.create_task(s.cancel())
+            await asyncio.sleep(0); assert not n.done(); release.set()
+            await asyncio.gather(c,n,c2)
+            assert old.done()
+            done=[e for e in events if e['type']=='response.done']
+            assert done[0]['response']['status']=='cancelled'
+            assert sum(e['type']=='response.done' and e['response']['id']==done[0]['response']['id'] for e in events)==1
+            assert any(e['type']=='response.output_text.done' for e in events)
+            await s.close()
+    asyncio.run(asyncio.wait_for(run(),5))
+
+
+def test_stale_turn_does_not_start_response():
+    import asyncio
+    async def run():
+        async def send(e): pass
+        s=Session(None,None,None,dict(id='rt',llm='llm',tts='tts',stt='stt',voice='v',threshold=.5,silence_ms=400,prefix_ms=300),send)
+        s.turn=2
+        await s.start_response(turn=1)
+        assert s.task is None
+        s.active=True
+        await s.start_response(turn=2)
+        assert s.task is None
+    asyncio.run(run())

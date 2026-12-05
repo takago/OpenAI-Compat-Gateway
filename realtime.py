@@ -187,24 +187,50 @@ class Session:
     def __init__(self, app, store, upstream_key, p, send, vad_factory=Silero):
         self.app=app; self.store=store; self.upstream_key=upstream_key; self.p=p; self.send=send; self.vad_factory=vad_factory
         self.vad=None; self.pending=bytearray(); self.buffer=bytearray(); self.active=False; self.quiet=0; self.clock=0; self.start=0; self.item=None
-        self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.closed=False
+        self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
         self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt']},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
         if not p['llm']: self.config.pop('output_modalities'); self.config.pop('instructions'); self.config['audio'].pop('output')
+    def trace(self, direction, kind, data=None):
+        if not self.debug or kind in ('input_audio_buffer.append','response.output_audio.delta','response.output_audio_transcript.delta','response.output_text.delta','response.function_call_arguments.delta'): return
+        data=data or {}; ids={k:data[k] for k in ('response_id','item_id','output_index','content_index','previous_item_id') if k in data and isinstance(data[k],(str,int,type(None)))}
+        for k in ('response','item'):
+            obj=data.get(k)
+            if isinstance(obj,dict): ids[k]={f:obj[f] for f in ('id','type','status') if f in obj and isinstance(obj[f],str)}
+        LOG.info('Realtime %s %s %s %s',self.config['id'],direction,kind,ids)
     async def event(self,kind,**data):
-        async with self.lock: await self.send({'type':kind,'event_id':uid('event'),**data})
+        async with self.lock:
+            await self.send({'type':kind,'event_id':uid('event'),**data})
+            self.trace('TX',kind,data)
     async def error(self,message,event_id=None): await self.event('error',error={'type':'invalid_request_error','code':'invalid_request','message':str(message)[:300],'event_id':event_id})
     async def begin(self): await self.event('session.created',session=self.config)
-    async def cancel(self):
-        if self.task and not self.task.done():
-            self.task.cancel(); await asyncio.gather(self.task,return_exceptions=True)
+    async def _cancel_locked(self):
+        task=self.task
+        if task and not task.done():
+            self.trace('STATE','cancel')
+            if not self.finishing: task.cancel()
+            await asyncio.shield(asyncio.gather(task,return_exceptions=True))
         self.task=None
+    async def cancel(self):
+        async with self.transition: await self._cancel_locked()
+    async def start_response(self,cfg=None,turn=None):
+        async with self.transition:
+            if self.closed or (turn is not None and (turn!=self.turn or self.active)): return
+            if turn is None and self.task and not self.task.done():
+                # Duplicate create requests can occur during server VAD. Do not
+                # terminate a working voice session for a redundant request.
+                self.trace('STATE','duplicate_response_create'); return
+            await self._cancel_locked()
+            if self.closed or (turn is not None and (turn!=self.turn or self.active)): return
+            self.task=asyncio.create_task(self.respond(cfg))
     async def close(self):
-        self.closed=True; await self.cancel()
+        self.closed=True
         if self.asr_task and not self.asr_task.done():
             self.asr_task.cancel(); await asyncio.gather(self.asr_task,return_exceptions=True)
+        await self.cancel()
+        self.trace('STATE','closed')
     async def handle(self,e):
         try:
-            t=e['type']
+            t=e['type']; self.trace('RX',t,e)
             if t=='session.update':
                 update=e['session']; new=copy.deepcopy(self.config); merge(new,update)
                 if new['model']!=self.config['model'] or new['type']!=self.config['type']: raise ValueError('Model/session type cannot change')
@@ -227,11 +253,11 @@ class Session:
             elif t=='response.cancel': await self.cancel()
             elif t=='response.create':
                 if not self.p['llm']: raise ValueError('Transcription-only session')
-                if self.task and not self.task.done(): raise ValueError('Response or transcription in progress')
                 overrides=e.get('response') or {}; cfg=copy.deepcopy(self.config); merge(cfg,overrides); tool_settings(cfg)
                 if cfg.get('output_modalities') not in (['audio'],['text']): raise ValueError('Unsupported output_modalities')
                 if overrides.get('conversation','auto')!='auto' or 'input' in overrides: raise ValueError('Custom response input/conversation not supported')
-                self.task=asyncio.create_task(self.respond_after_asr(cfg))
+                if self.asr_task: await asyncio.shield(self.asr_task)
+                await self.start_response(cfg)
             elif t=='conversation.item.create':
                 item=copy.deepcopy(e['item']); item['id']=item.get('id') or uid('item'); item['status']='completed'
                 if any(h['id']==item['id'] for h in self.history): raise ValueError('Duplicate item ID')
@@ -271,9 +297,9 @@ class Session:
                 limit=max(1536,(int(td.get('prefix_padding_ms',300))+32)*48)
                 if len(self.buffer)>limit: del self.buffer[:-limit]
                 if prob>=float(td.get('threshold',.5)):
-                    self.active=True; self.quiet=0; self.item=uid('item'); self.start=max(0,self.clock-len(self.buffer)//48)
-                    await self.event('input_audio_buffer.speech_started',audio_start_ms=self.start,item_id=self.item)
+                    self.turn+=1; self.active=True; self.quiet=0; self.item=uid('item'); self.start=max(0,self.clock-len(self.buffer)//48)
                     if self.p['llm'] and td.get('interrupt_response',True): await self.cancel()
+                    await self.event('input_audio_buffer.speech_started',audio_start_ms=self.start,item_id=self.item)
             else:
                 self.quiet=self.quiet+32 if prob<float(td.get('threshold',.5))-.1 else 0
                 if self.quiet>=int(td.get('silence_duration_ms',400)) or len(self.buffer)>=48000*120:
@@ -282,15 +308,15 @@ class Session:
         if len(self.buffer)<4800: raise ValueError('Audio buffer must contain at least 100 ms')
         raw=bytes(self.buffer); self.buffer.clear(); self.active=False; self.quiet=0; item=self.item or uid('item'); self.item=None
         await self.event('input_audio_buffer.committed',item_id=item,previous_item_id=self.history[-1]['id'] if self.history else None)
-        previous=self.asr_task
+        previous=self.asr_task; turn=self.turn
         async def ordered():
             if previous: await previous
-            await self.transcribe(raw,item,auto)
+            await self.transcribe(raw,item,auto,turn)
         self.asr_task=asyncio.create_task(ordered())
     def upstream(self,model,ep):
         m=model_for(self.store,model,ep); b=next(b for b in self.store.backends() if b['id']==m['backend_id']); key=self.upstream_key(b)
         return b['url'],m['upstream_id'],{'Authorization':'Bearer '+key} if key else {}
-    async def transcribe(self,raw,item,auto):
+    async def transcribe(self,raw,item,auto,turn=None):
         obj={'id':item,'type':'message','role':'user','status':'completed','content':[{'type':'input_audio','transcript':None}]}
         try:
             await self.event('conversation.item.added',item=obj,previous_item_id=None)
@@ -302,18 +328,15 @@ class Session:
             obj['content'][0]['transcript']=text; self.history.append({'id':item,'role':'user','content':text}); await self.event('conversation.item.done',item=obj)
             await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
             if auto and self.p['llm'] and text.strip():
-                await self.cancel(); self.task=asyncio.create_task(self.respond())
+                await self.start_response(turn=turn)
         except asyncio.CancelledError: raise
         except Exception: await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error={'type':'server_error','code':'transcription_failed','message':'STT request failed'})
-    async def respond_after_asr(self,cfg=None):
-        if self.asr_task: await asyncio.shield(self.asr_task)
-        await self.respond(cfg)
     async def respond(self,cfg=None):
         cfg=copy.deepcopy(cfg or self.config)
         rid=uid('resp'); iid=uid('item'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; text=''; status='completed'
         part={'type':kind,**({'transcript':''} if mode=='audio' else {'text':''})}; item={'id':iid,'type':'message','role':'assistant','status':'in_progress','content':[part]}
         resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode]}
-        output=[]; calls={}; message_started=False; common={}
+        output=[]; calls={}; message_started=False; common={}; spoken=''; audio_done=False; transcript_done=False; text_done=False
         async def start_message():
             nonlocal message_started,common
             if message_started:return
@@ -362,37 +385,55 @@ class Session:
                 if buf:await queue.put(buf)
                 await queue.put(None)
             async def synth():
+                nonlocal spoken
                 while True:
                     sentence=await queue.get()
                     if sentence is None:return
                     if not sentence.strip():continue
                     u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':sentence,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
                     r=await self.app.state.client.post(u+'/audio/speech',headers=k,json=body,timeout=120); await check_upstream(r, 'TTS'); raw=pcm24(r.content,self.p['tts_rate']); self.voice_locked=True
-                    await self.event('response.output_audio_transcript.delta',**common,delta=sentence)
+                    await self.event('response.output_audio_transcript.delta',**common,delta=sentence); spoken+=sentence
                     for i in range(0,len(raw),4800):await self.event('response.output_audio.delta',**common,delta=base64.b64encode(raw[i:i+4800]).decode())
             async with asyncio.TaskGroup() as group:
                 group.create_task(generate()); group.create_task(synth())
+            self.finishing=True
             if message_started:
-                if mode=='audio': await self.event('response.output_audio.done',**common); await self.event('response.output_audio_transcript.done',**common,transcript=text); part['transcript']=text
-                else: await self.event('response.output_text.done',**common,text=text); part['text']=text
+                if mode=='audio': await self.event('response.output_audio.done',**common); audio_done=True; await self.event('response.output_audio_transcript.done',**common,transcript=spoken); transcript_done=True; part['transcript']=spoken
+                else: await self.event('response.output_text.done',**common,text=text); text_done=True; part['text']=text
             if calls:
                 for oi,obj,started in calls.values():
                     if not obj['name']:raise ValueError('Missing tool name')
-                    if not started:await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj))
+                    if not started:
+                        await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj))
+                        for idx,entry in calls.items():
+                            if entry[1] is obj: calls[idx]=(oi,obj,True); break
                     await self.event('response.function_call_arguments.done',response_id=rid,item_id=obj['id'],output_index=oi,call_id=obj['call_id'],name=obj['name'],arguments=obj['arguments'])
                 # One upstream assistant message may carry multiple tool calls.
                 self.history.append({'id':next(iter(calls.values()))[1]['id'],'role':'assistant','content':text or None,'tool_calls':[{'id':obj['call_id'],'type':'function','function':{'name':obj['name'],'arguments':obj['arguments']}} for _,obj,_ in calls.values()]})
             elif message_started:self.history.append({'id':iid,'role':'assistant','content':text})
-        except asyncio.CancelledError: status='cancelled'
-        except Exception: status='failed'; await self.error('Response generation failed (LLM or TTS)')
+        except asyncio.CancelledError: status='cancelled'; self.finishing=True
+        except Exception as exc:
+            status='failed'; self.finishing=True; self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); await self.error('Response generation failed (LLM or TTS)')
         finally:
+            self.finishing=True
             if not self.closed:
+                if message_started:
+                    if mode=='audio':
+                        part['transcript']=spoken
+                        if not audio_done: await self.event('response.output_audio.done',**common)
+                        if not transcript_done: await self.event('response.output_audio_transcript.done',**common,transcript=spoken)
+                    else:
+                        part['text']=text
+                        if not text_done: await self.event('response.output_text.done',**common,text=text)
                 for oi,obj in enumerate(output):
+                    if obj is not item and not any(o is obj and started for _,o,started in calls.values()):
+                        await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj))
                     obj['status']='completed' if status=='completed' else 'incomplete'
                     if obj is item:await self.event('response.content_part.done',**common,part=part)
                     await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj)
-                resp.update(status=status,output=output,status_details=None if status=='completed' else {'type':status,'reason':'client_cancelled' if status=='cancelled' else 'server_error'})
+                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':'client_cancelled'} if status=='cancelled' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':'Response generation failed'}}))
                 await self.event('response.done',response=resp)
+            self.finishing=False
 
 def install_ws(app,store,upstream_key,admin_guard=None):
     async def run(ws,secret,name,already_accepted=False,admin_check=None):
