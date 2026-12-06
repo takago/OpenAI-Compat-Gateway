@@ -219,7 +219,38 @@ def test_stale_turn_does_not_start_response():
         s.turn=2
         await s.start_response(turn=1)
         assert s.task is None
-        s.active=True
+        s.active=True  # Unconfirmed VAD must not invalidate a recognized turn.
         await s.start_response(turn=2)
-        assert s.task is None
+        assert s.task is not None
+        await s.cancel()
+    asyncio.run(run())
+
+
+def test_empty_transcription_preserves_response():
+    import asyncio
+    from types import SimpleNamespace
+    async def run():
+        events=[]
+        async def send(e): events.append(e)
+        results=iter(['', ' \n\t　', None, ' リボンかわいいね。 ', ''])
+        async def post(*args, **kwargs):
+            return httpx.Response(200,json={'text':next(results)},request=httpx.Request('POST','http://stt/v1/audio/transcriptions'))
+        app=SimpleNamespace(state=SimpleNamespace(client=SimpleNamespace(post=post)))
+        s=Session(app,None,None,dict(id='rt',llm='llm',tts='tts',stt='stt',voice='v',threshold=.5,silence_ms=400,prefix_ms=300),send)
+        s.upstream=lambda *args: ('http://stt/v1','stt',{})
+        async def respond(cfg=None): await asyncio.Event().wait()
+        s.respond=respond
+        await s.start_response()
+        original=s.task
+        for i in range(3): await s.transcribe(b'\x00'*4800,str(i),True)
+        assert s.history==[] and s.turn==0 and s.task is original and not original.done()
+        assert [e['type'] for e in events]==['conversation.item.deleted']*3
+        s.active=True
+        await s.transcribe(b'\x00'*4800,'valid',True)
+        assert s.history==[{'id':'valid','role':'user','content':'リボンかわいいね。'}]
+        assert s.task is not original and original.done()
+        current=s.task
+        await s.transcribe(b'\x00'*4800,'empty',True)
+        assert s.task is current and not current.done() and s.turn==1
+        await s.close()
     asyncio.run(run())

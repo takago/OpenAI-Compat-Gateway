@@ -22,9 +22,10 @@ function play(s,encoded){const str=atob(encoded);if(!str.length||str.length%2)re
 function send(s,data){if(active===s&&s.ws?.readyState===WebSocket.OPEN)s.ws.send(JSON.stringify(data));}
 function stop(s=active,msg='終了しました'){if(!s||active!==s)return;active=null;s.ready=false;clearPlayback(s);s.stream?.getTracks().forEach(t=>t.stop());s.worklet?.disconnect();s.source?.disconnect();s.ctx?.close().catch(()=>{});if(s.ws&&s.ws.readyState<2)s.ws.close();E('level').value=0;busy(false);status(msg);}
 function event(s,e){if(active!==s)return;switch(e.type){case 'session.created':{const session={type:s.p.llm?'realtime':'transcription',audio:{input:{turn_detection:{interrupt_response:s.interrupt}}}};if(s.p.llm){session.instructions=s.instructions;if(s.voice)session.audio.output={voice:s.voice};}send(s,{type:'session.update',session});break;}case 'session.updated':s.ready=true;status('会話中');break;
-case 'input_audio_buffer.speech_started':status('発話中');if(s.interrupt){if(s.response)s.blocked.add(s.response);const hadAudio=s.sources.size>0;clearPlayback(s);if(hadAudio&&s.item&&s.responseDone){send(s,{type:'conversation.item.truncate',item_id:s.item,content_index:0,audio_end_ms:0});s.item=null;}}break;
+case 'input_audio_buffer.speech_started':status('発話中');break;
 case 'input_audio_buffer.speech_stopped':status('認識中');break;
-case 'conversation.item.input_audio_transcription.completed':log('User：'+e.transcript);status(s.p.llm?'応答生成中':'会話中');break;
+case 'conversation.item.deleted':if(!s.response||s.responseDone)status('会話中');else status('応答生成中');break;
+case 'conversation.item.input_audio_transcription.completed':{const text=(e.transcript||'').trim();if(!text)break;if(s.interrupt){if(s.response)s.blocked.add(s.response);const hadAudio=s.sources.size>0;clearPlayback(s);if(hadAudio&&s.item&&s.responseDone){send(s,{type:'conversation.item.truncate',item_id:s.item,content_index:0,audio_end_ms:0});s.item=null;}}log('User：'+text);status(s.p.llm?'応答生成中':'会話中');break;}
 case 'response.created':status('応答生成中');s.response=e.response.id;s.item=null;s.responseDone=false;s.line=null;break;
 case 'response.output_item.added':if(e.response_id===s.response)s.item=e.item.id;break;
 case 'response.output_audio.delta':if(!s.blocked.has(e.response_id))play(s,e.delta);break;

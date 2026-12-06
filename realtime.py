@@ -214,13 +214,13 @@ class Session:
         async with self.transition: await self._cancel_locked()
     async def start_response(self,cfg=None,turn=None):
         async with self.transition:
-            if self.closed or (turn is not None and (turn!=self.turn or self.active)): return
+            if self.closed or (turn is not None and turn!=self.turn): return
             if turn is None and self.task and not self.task.done():
                 # Duplicate create requests can occur during server VAD. Do not
                 # terminate a working voice session for a redundant request.
                 self.trace('STATE','duplicate_response_create'); return
             await self._cancel_locked()
-            if self.closed or (turn is not None and (turn!=self.turn or self.active)): return
+            if self.closed or (turn is not None and turn!=self.turn): return
             self.task=asyncio.create_task(self.respond(cfg))
     async def close(self):
         self.closed=True
@@ -297,8 +297,7 @@ class Session:
                 limit=max(1536,(int(td.get('prefix_padding_ms',300))+32)*48)
                 if len(self.buffer)>limit: del self.buffer[:-limit]
                 if prob>=float(td.get('threshold',.5)):
-                    self.turn+=1; self.active=True; self.quiet=0; self.item=uid('item'); self.start=max(0,self.clock-len(self.buffer)//48)
-                    if self.p['llm'] and td.get('interrupt_response',True): await self.cancel()
+                    self.active=True; self.quiet=0; self.item=uid('item'); self.start=max(0,self.clock-len(self.buffer)//48)
                     await self.event('input_audio_buffer.speech_started',audio_start_ms=self.start,item_id=self.item)
             else:
                 self.quiet=self.quiet+32 if prob<float(td.get('threshold',.5))-.1 else 0
@@ -308,10 +307,10 @@ class Session:
         if len(self.buffer)<4800: raise ValueError('Audio buffer must contain at least 100 ms')
         raw=bytes(self.buffer); self.buffer.clear(); self.active=False; self.quiet=0; item=self.item or uid('item'); self.item=None
         await self.event('input_audio_buffer.committed',item_id=item,previous_item_id=self.history[-1]['id'] if self.history else None)
-        previous=self.asr_task; turn=self.turn
+        previous=self.asr_task
         async def ordered():
             if previous: await previous
-            await self.transcribe(raw,item,auto,turn)
+            await self.transcribe(raw,item,auto)
         self.asr_task=asyncio.create_task(ordered())
     def upstream(self,model,ep):
         m=model_for(self.store,model,ep); b=next(b for b in self.store.backends() if b['id']==m['backend_id']); key=self.upstream_key(b)
@@ -319,15 +318,23 @@ class Session:
     async def transcribe(self,raw,item,auto,turn=None):
         obj={'id':item,'type':'message','role':'user','status':'completed','content':[{'type':'input_audio','transcript':None}]}
         try:
-            await self.event('conversation.item.added',item=obj,previous_item_id=None)
             url,mid,h=self.upstream(self.p['stt'],'POST /v1/audio/transcriptions'); data={'model':mid,'response_format':'json'}
             tr=self.config['audio']['input'].get('transcription') or {}
             for k in ('language','prompt'):
                 if tr.get(k):data[k]=tr[k]
             r=await self.app.state.client.post(url+'/audio/transcriptions',headers=h,data=data,files={'file':('speech.wav',wav_bytes(raw),'audio/wav')},timeout=120); await check_upstream(r, 'STT'); text=r.json()['text']
+            text=(text or '').strip()
+            if not text:
+                self.trace('STATE','empty_transcription_discarded',{'item_id':item})
+                await self.event('conversation.item.deleted',item_id=item)
+                return
+            self.turn+=1; turn=self.turn
+            td=self.config['audio']['input'].get('turn_detection')
+            await self.event('conversation.item.added',item=obj,previous_item_id=self.history[-1]['id'] if self.history else None)
             obj['content'][0]['transcript']=text; self.history.append({'id':item,'role':'user','content':text}); await self.event('conversation.item.done',item=obj)
             await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
-            if auto and self.p['llm'] and text.strip():
+            if self.p['llm'] and td is not None and td.get('interrupt_response',True): await self.cancel()
+            if auto and self.p['llm']:
                 await self.start_response(turn=turn)
         except asyncio.CancelledError: raise
         except Exception: await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error={'type':'server_error','code':'transcription_failed','message':'STT request failed'})
