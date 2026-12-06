@@ -102,13 +102,13 @@ def validate_profile(store, kind, p):
     vp=get_profile(store,'voice',voice)
     if vp and vp['tts']!=p.get('tts'): raise HTTPException(400,'Voice/TTS mismatch')
     try:
-        threshold=float(p.get('threshold',.5)); silence=int(p.get('silence_ms',400)); prefix=int(p.get('prefix_ms',300)); rate=int(p.get('tts_rate',24000))
-        if not 0<threshold<1 or not 100<=silence<=3000 or not 0<=prefix<=1000 or not 8000<=rate<=48000: raise ValueError()
+        threshold=float(p.get('threshold',.5)); silence=int(p.get('silence_ms',400)); prefix=int(p.get('prefix_ms',300)); speech_start=int(p.get('speech_start_ms',160)); rate=int(p.get('tts_rate',24000))
+        if not 0<threshold<1 or not 100<=silence<=3000 or not 0<=prefix<=1000 or not 32<=speech_start<=1000 or not 8000<=rate<=48000: raise ValueError()
     except (ValueError,TypeError): raise HTTPException(400,'Invalid audio settings')
     effort=p.get('reasoning_effort','auto')
     if effort == '': effort = 'auto'
     if effort not in REASONING_EFFORTS: raise HTTPException(400,'Invalid reasoning effort')
-    return dict(reasoning_effort=effort,id=p['id'],stt=p['stt'],llm=p.get('llm',''),tts=p.get('tts',''),voice=voice,threshold=threshold,silence_ms=silence,prefix_ms=prefix,tts_rate=rate)
+    return dict(reasoning_effort=effort,id=p['id'],stt=p['stt'],llm=p.get('llm',''),tts=p.get('tts',''),voice=voice,threshold=threshold,silence_ms=silence,prefix_ms=prefix,speech_start_ms=speech_start,tts_rate=rate)
 
 class Silero:
     """Per-session recurrent state; shared ONNX runtime session, CPU only."""
@@ -186,13 +186,13 @@ def chat_messages(history):
 class Session:
     def __init__(self, app, store, upstream_key, p, send, vad_factory=Silero):
         self.app=app; self.store=store; self.upstream_key=upstream_key; self.p=p; self.send=send; self.vad_factory=vad_factory
-        self.vad=None; self.pending=bytearray(); self.buffer=bytearray(); self.active=False; self.quiet=0; self.clock=0; self.start=0; self.item=None
+        self.vad=None; self.pending=bytearray(); self.buffer=bytearray(); self.active=False; self.voiced=0; self.quiet=0; self.clock=0; self.start=0; self.item=None
         self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
-        self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt']},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
+        self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt']},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'speech_start_ms':p.get('speech_start_ms',160),'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
         if not p['llm']: self.config.pop('output_modalities'); self.config.pop('instructions'); self.config['audio'].pop('output')
     def trace(self, direction, kind, data=None):
         if not self.debug or kind in ('input_audio_buffer.append','response.output_audio.delta','response.output_audio_transcript.delta','response.output_text.delta','response.function_call_arguments.delta'): return
-        data=data or {}; ids={k:data[k] for k in ('response_id','item_id','output_index','content_index','previous_item_id') if k in data and isinstance(data[k],(str,int,type(None)))}
+        data=data or {}; ids={k:data[k] for k in ('response_id','item_id','output_index','content_index','previous_item_id','duration_ms','probability','transcript_chars','interrupt') if k in data and isinstance(data[k],(str,int,float,type(None)))}
         for k in ('response','item'):
             obj=data.get(k)
             if isinstance(obj,dict): ids[k]={f:obj[f] for f in ('id','type','status') if f in obj and isinstance(obj[f],str)}
@@ -212,16 +212,21 @@ class Session:
         self.task=None
     async def cancel(self):
         async with self.transition: await self._cancel_locked()
-    async def start_response(self,cfg=None,turn=None):
-        async with self.transition:
-            if self.closed or (turn is not None and turn!=self.turn): return
-            if turn is None and self.task and not self.task.done():
-                # Duplicate create requests can occur during server VAD. Do not
-                # terminate a working voice session for a redundant request.
-                self.trace('STATE','duplicate_response_create'); return
-            await self._cancel_locked()
-            if self.closed or (turn is not None and turn!=self.turn): return
-            self.task=asyncio.create_task(self.respond(cfg))
+    async def start_response(self,cfg=None,turn=None,interrupt=True):
+        while True:
+            async with self.transition:
+                if self.closed or (turn is not None and turn!=self.turn): return
+                if turn is None and self.task and not self.task.done():
+                    self.trace('STATE','duplicate_response_create'); return
+                if not interrupt and self.task and not self.task.done():
+                    previous=self.task
+                    self.trace('STATE','waiting_for_previous_response')
+                else:
+                    await self._cancel_locked()
+                    if self.closed or (turn is not None and turn!=self.turn): return
+                    self.task=asyncio.create_task(self.respond(cfg))
+                    return
+            await asyncio.shield(asyncio.gather(previous,return_exceptions=True))
     async def close(self):
         self.closed=True
         if self.asr_task and not self.asr_task.done():
@@ -244,11 +249,11 @@ class Session:
                 td=new['audio']['input'].get('turn_detection')
                 if td is not None:
                     if td.get('type')!='server_vad': raise ValueError('Only server_vad or null is supported')
-                    if not 0<float(td.get('threshold',.5))<1 or not 100<=int(td.get('silence_duration_ms',400))<=3000 or not 0<=int(td.get('prefix_padding_ms',300))<=1000: raise ValueError('Invalid VAD settings')
+                    if not 0<float(td.get('threshold',.5))<1 or not 100<=int(td.get('silence_duration_ms',400))<=3000 or not 0<=int(td.get('prefix_padding_ms',300))<=1000 or not 32<=int(td.get('speech_start_ms',160))<=1000: raise ValueError('Invalid VAD settings')
                 tool_settings(new)
-                self.config=new; await self.event('session.updated',session=new)
+                self.voiced=0; self.config=new; await self.event('session.updated',session=new)
             elif t=='input_audio_buffer.append': await self.audio(base64.b64decode(e['audio'],validate=True))
-            elif t=='input_audio_buffer.clear': self.buffer.clear(); self.pending.clear(); self.active=False; self.item=None; self.quiet=0; self.vad=None; await self.event('input_audio_buffer.cleared')
+            elif t=='input_audio_buffer.clear': self.buffer.clear(); self.pending.clear(); self.active=False; self.voiced=0; self.item=None; self.quiet=0; self.vad=None; await self.event('input_audio_buffer.cleared')
             elif t=='input_audio_buffer.commit': await self.commit(False)
             elif t=='response.cancel': await self.cancel()
             elif t=='response.create':
@@ -294,9 +299,12 @@ class Session:
             frame=bytes(self.pending[:1536]); del self.pending[:1536]; self.clock+=32
             prob=await asyncio.to_thread(self.vad.probability,frame); self.buffer.extend(frame)
             if not self.active:
-                limit=max(1536,(int(td.get('prefix_padding_ms',300))+32)*48)
+                required=((int(td.get('speech_start_ms',160))+31)//32)*32
+                limit=(int(td.get('prefix_padding_ms',300))+required)*48
                 if len(self.buffer)>limit: del self.buffer[:-limit]
-                if prob>=float(td.get('threshold',.5)):
+                self.voiced=self.voiced+32 if prob>=float(td.get('threshold',.5)) else 0
+                if self.voiced>=required:
+                    self.trace('STATE','vad_start_confirmed',{'duration_ms':self.voiced,'probability':round(float(prob),3)})
                     self.active=True; self.quiet=0; self.item=uid('item'); self.start=max(0,self.clock-len(self.buffer)//48)
                     await self.event('input_audio_buffer.speech_started',audio_start_ms=self.start,item_id=self.item)
             else:
@@ -305,7 +313,7 @@ class Session:
                     await self.event('input_audio_buffer.speech_stopped',audio_end_ms=self.clock,item_id=self.item); await self.commit(td.get('create_response',True))
     async def commit(self,auto):
         if len(self.buffer)<4800: raise ValueError('Audio buffer must contain at least 100 ms')
-        raw=bytes(self.buffer); self.buffer.clear(); self.active=False; self.quiet=0; item=self.item or uid('item'); self.item=None
+        raw=bytes(self.buffer); self.buffer.clear(); self.active=False; self.voiced=0; self.quiet=0; item=self.item or uid('item'); self.item=None
         await self.event('input_audio_buffer.committed',item_id=item,previous_item_id=self.history[-1]['id'] if self.history else None)
         previous=self.asr_task
         async def ordered():
@@ -333,9 +341,11 @@ class Session:
             await self.event('conversation.item.added',item=obj,previous_item_id=self.history[-1]['id'] if self.history else None)
             obj['content'][0]['transcript']=text; self.history.append({'id':item,'role':'user','content':text}); await self.event('conversation.item.done',item=obj)
             await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
-            if self.p['llm'] and td is not None and td.get('interrupt_response',True): await self.cancel()
+            interrupt=td is not None and td.get('interrupt_response',True)
+            self.trace('STATE','transcription_accepted',{'item_id':item,'transcript_chars':len(text),'interrupt':interrupt})
+            if self.p['llm'] and interrupt: await self.cancel()
             if auto and self.p['llm']:
-                await self.start_response(turn=turn)
+                await self.start_response(turn=turn,interrupt=interrupt)
         except asyncio.CancelledError: raise
         except Exception: await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error={'type':'server_error','code':'transcription_failed','message':'STT request failed'})
     async def respond(self,cfg=None):

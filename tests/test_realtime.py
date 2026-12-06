@@ -254,3 +254,50 @@ def test_empty_transcription_preserves_response():
         assert s.task is current and not current.done() and s.turn==1
         await s.close()
     asyncio.run(run())
+
+
+def test_vad_requires_consecutive_frames_and_preserves_prefix():
+    import asyncio
+    async def run():
+        events=[]; captured=[]
+        async def send(e): events.append(e)
+        class FakeVad:
+            def probability(self, frame): return .9 if frame[0]==1 else .1
+        s=Session(None,None,None,dict(id='rt',llm='',tts='',stt='stt',voice='',threshold=.5,silence_ms=400,prefix_ms=300),send,vad_factory=FakeVad)
+        async def transcribe(raw,item,auto): captured.append(raw)
+        s.transcribe=transcribe
+        noise=b'\x01\x00'*768; quiet=b'\x00\x00'*768
+        await s.audio((quiet*10+noise*4+quiet)*2)
+        assert not s.active and not events
+        await s.audio(quiet*10)
+        await s.audio(noise*4)
+        assert not s.active
+        await s.audio(noise)
+        assert s.active and events[0]['type']=='input_audio_buffer.speech_started'
+        assert bytes(s.buffer)==(quiet*10+noise*5)[-460*48:]
+        await s.audio(quiet*13)
+        await s.asr_task
+        assert captured[0]==(quiet*10+noise*5)[-460*48:]+quiet*13
+        assert not s.active and s.voiced==0
+        await s.close()
+    asyncio.run(run())
+
+
+def test_noninterrupting_response_waits_without_cancelling():
+    import asyncio
+    async def run():
+        async def send(e): pass
+        s=Session(None,None,None,dict(id='rt',llm='llm',tts='tts',stt='stt',voice='v',threshold=.5,silence_ms=400,prefix_ms=300),send)
+        release=asyncio.Event(); calls=[]
+        async def respond(cfg=None):
+            calls.append(1); await release.wait()
+        s.respond=respond
+        await s.start_response(); original=s.task
+        s.turn=1
+        queued=asyncio.create_task(s.start_response(turn=1,interrupt=False))
+        await asyncio.sleep(0)
+        assert s.task is original and not original.done() and not queued.done()
+        release.set(); await queued; await s.task
+        assert not original.cancelled() and len(calls)==2
+        await s.close()
+    asyncio.run(run())

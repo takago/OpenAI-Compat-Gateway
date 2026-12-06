@@ -195,3 +195,7 @@ sudo journalctl -u openai-compat-gateway -f
 ### 連続発話の診断
 
 Open WebUI等で通話が終了する場合は，systemdサービスのオーバーライドに `Environment="REALTIME_DEBUG=1"` を設定して再起動し，`journalctl -u openai-compat-gateway -f` を確認してください．イベント種別，関連ID，応答状態を記録します．音声チャンクや会話本文は記録しません．診断後は設定を解除してください．
+
+### 発話開始判定と割り込み
+
+`speech_start_ms`（プロファイルおよび `session.audio.input.turn_detection` の独自拡張，32〜1000ms，既定160ms）で連続音声判定時間を指定できます．32ms単位で切り上げます．`prefix_padding_ms`（プロファイルでは `prefix_ms`）に判定時間を加えた音声を保持するため，既定では460ms（24kHz PCM16で22,080バイト）です．閾値未満のフレームで連続判定をリセットします．空のSTT結果は破棄し，有効な認識結果が確定した場合のみ自動割り込みを行います．割り込みOFFでは既存応答の生成完了を待って次の応答を開始し，テスト画面では音声を順次再生します．テスト画面のVAD設定は接続開始時に適用されます．`REALTIME_DEBUG=1` でサーバの判定ログを，テスト画面のデバッグチェックでブラウザコンソールの再生停止理由を確認できます．

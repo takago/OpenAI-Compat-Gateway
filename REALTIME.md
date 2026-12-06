@@ -178,3 +178,7 @@ References: [OpenAI Realtime guide](https://developers.openai.com/api/docs/guide
 ### Diagnosing consecutive speech turns
 
 Set `Environment="REALTIME_DEBUG=1"` in the systemd service override and restart the service. Inspect `journalctl -u openai-compat-gateway -f` for event types, IDs and response state. Audio chunks and conversation text are excluded. Disable this setting after diagnosis.
+
+### Speech onset and interruption
+
+The gateway extension `speech_start_ms` (profile and `session.audio.input.turn_detection`, 32–1000 ms, default 160) requires consecutive voiced frames, rounded up to 32 ms. The pre-roll buffer holds `prefix_padding_ms` (profile: `prefix_ms`) plus the effective onset duration (460 ms by default). Empty transcripts are discarded. With interruption disabled, automatic responses wait for existing generation to complete; the test browser queues playback. Test-page VAD settings apply at connection time. Enable `REALTIME_DEBUG=1` for server diagnostics and the test-page debug checkbox for browser playback-stop reasons.
