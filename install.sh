@@ -9,12 +9,9 @@ SRC=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 DEST=/opt/openai-compat-gateway
 SERVICE=openai-compat-gateway
 USERNAME=openai-gateway
-INSTALL_MCP=false
-INSTALL_TOOLS=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mcp) INSTALL_MCP=true;;
-    --tools) INSTALL_TOOLS=true;;
+    --mcp|--tools) ;; # Legacy options; all runtime dependencies are installed by default.
     *) echo "Usage: sudo ./install.sh [--mcp] [--tools]" >&2; exit 1;;
   esac
   shift
@@ -41,13 +38,13 @@ fi
 if [[ ! -x "$DEST/.venv/bin/python" ]]; then
   python3 -m venv "$DEST/.venv"
 fi
-"$DEST/.venv/bin/python" -m pip install -r "$DEST/requirements.txt"
-if $INSTALL_MCP; then
-  "$DEST/.venv/bin/python" -m pip install -r "$DEST/requirements-mcp.txt"
-fi
-if $INSTALL_TOOLS; then
-  "$DEST/.venv/bin/python" -m pip install -r "$DEST/requirements-tools.txt"
-fi
+# Resolve all runtime dependencies together to avoid incompatible sequential installs.
+"$DEST/.venv/bin/python" -m pip install \
+  -r "$DEST/requirements.txt" \
+  -r "$DEST/requirements-realtime.txt" \
+  -r "$DEST/requirements-mcp.txt" \
+  -r "$DEST/requirements-tools.txt"
+"$DEST/.venv/bin/python" -m pip check
 install -m 0644 "$SRC/openai-compat-gateway.service" /etc/systemd/system/openai-compat-gateway.service
 systemctl daemon-reload
 systemctl enable --now "$SERVICE"

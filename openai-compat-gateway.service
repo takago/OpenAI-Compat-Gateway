@@ -8,6 +8,7 @@ Type=simple
 User=openai-gateway
 Group=openai-gateway
 WorkingDirectory=/opt/openai-compat-gateway
+Environment="SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
 Environment=GATEWAY_DB=/var/lib/openai-compat-gateway/gateway.sqlite3
 ExecStart=/opt/openai-compat-gateway/.venv/bin/uvicorn gateway:app --host 127.0.0.1 --port 8765
 StateDirectory=openai-compat-gateway

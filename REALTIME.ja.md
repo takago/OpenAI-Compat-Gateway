@@ -6,11 +6,10 @@
 
 ## 更新とセットアップ
 
-既存の管理画面のバックアップ機能で SQLite を保存してから更新してください．`install.sh` は既存データベースを上書きしません．
+既存の管理画面のバックアップ機能で SQLite を保存してから更新してください．`install.sh` は既存データベースを上書きせず，Realtime，MCP，Trafilaturaを含む全実行時Python依存パッケージを導入します．追加オプションは不要です．
 
 ```bash
 sudo ./install.sh
-sudo /opt/openai-compat-gateway/.venv/bin/pip install -r /opt/openai-compat-gateway/requirements-realtime.txt
 ```
 
 Silero VAD の公式モデル（標準の 16/8 kHz 対応 `silero_vad.onnx`，state と sr を入力する版）を以下から取得します．ダウンロード後は運用者がファイルを検証し，所定の位置に配置してください．
@@ -87,29 +86,14 @@ Realtimeモデルの編集画面で `auto`，`none`，`low`，`medium`，`high` 
 
 ## MCPサーバ連携（初期実装）
 
-RealtimeプロファイルにMCPサーバを割り当てると，会話用LLMが外部ツールを選択し，Gatewayが実行して結果をLLMに渡します．通常の `function` ツールは従来どおりクライアント側で実行します．MCP未割当のプロファイル，通常のHTTP APIは従来の経路を利用します．
-
-### 導入
-
-通常のインストール時にMCP依存パッケージも追加する場合は次のようにします．既存のSQLiteデータベースは上書きしません．
-
-```bash
-sudo ./install.sh --mcp
-```
-
-既に本版のファイルをインストール済みの場合は，依存パッケージだけを追加できます．
-
-```bash
-sudo /opt/openai-compat-gateway/.venv/bin/python -m pip install -r /opt/openai-compat-gateway/requirements-mcp.txt
-sudo systemctl restart openai-compat-gateway
-```
+RealtimeプロファイルにMCPサーバを割り当てると，会話用LLMが外部ツールを選択し，Gatewayが実行して結果をLLMに渡します．通常の `function` ツールは従来どおりクライアント側で実行します．内蔵ツールも外部MCPも未割当のプロファイルは従来の経路を利用します．通常のHTTP APIは変更しません．
 
 ### 管理画面での設定
 
-1. MCP Serversタブで「＋ 追加」を選び，一意なIDとStreamable HTTPのMCPエンドポイントのURLを登録します（例：`http://192.168.1.20:8080/mcp`）．初期状態では無効かつ許可ツールなしです．
+1. Toolsタブの External MCP Servers で「＋ 追加」を選び，一意なIDとStreamable HTTPのMCPエンドポイントのURLを登録します（例：`http://192.168.1.20:8080/mcp`）．初期状態では無効かつ許可ツールなしです．
 2. 認証が必要な場合は，Bearerトークンを格納した環境変数の名前を登録します．変数はGatewayサービスの実行環境に設定してください．キーの値は管理画面やSQLiteには保存されません．必要に応じてsystemdの `EnvironmentFile` を利用し，ファイルの権限を制限してください．
 3. 登録後にToolsを選ぶと，MCPの `tools/list` でツール定義を取得します．実行を許可するツールにチェックを付けて保存します．信頼できるサーバについては，編集画面で全ツールの自動実行を許可することもできます．
-4. MCPサーバを有効にし，Realtimeタブで対象プロファイルを編集して利用するMCPサーバを選択します．MCPの割り当てがないプロファイルには影響しません．
+4. MCPサーバを有効にし，Realtimeタブで対象プロファイルを編集して利用するMCPサーバを選択します．内蔵ツールも外部MCPも未割当のプロファイルには影響しません．
 5. テスト対話で外部ツールを必要とする指示を入力します．ログにMCPのツール名，引数，結果が表示されます．認証情報や機密データが含まれるツールを試す際にはログの取り扱いに注意してください．
 
 FusionVRMなどの接続先の実際のMCP URLを使用してください．GatewayにはFusionVRM固有のツール名や処理はありません．LLMはFunction Calling対応モデルを指定し，vLLM等では適切なtool parserを有効にしてください．
@@ -260,4 +244,10 @@ Open WebUI等で通話が終了する場合は，systemdサービスのオーバ
 
 ## 内蔵ツール
 
+Toolsタブの Built-in Tools で設定・有効化し，Realtimeプロファイルの Built-in Tools で選択します．SearXNGのURLは `/search` を除いたベースURLを指定し，保存後に単体テストを行ってください．
+
 Realtimeプロファイルの `builtin_tools` 配列で選択し，管理者による個別の有効設定も必要です．管理API `POST /admin/api/builtin-tools/{name}` は設定保存，`POST /admin/api/builtin-tools/{name}/test` は保存済み設定での単体試験（JSON引数）です．両者とも管理者認証とCSRFが必要です．内蔵ツールは `builtin__` 名前空間でLLMに提示され，外部イベントはGateway独自拡張として `server_label: builtin` の `mcp_call` を再利用します．クライアントが結果を送る必要はありません．内蔵と外部MCPは同一の8ラウンド・16呼び出し制限を共有し，内蔵ツールを選択したプロファイルではツール実行時間の合計を120秒に制限します（LLM，TTS，ツール一覧取得は別）．外部サイトのデータは信頼できない入力です．プロンプトインジェクションを完全に防ぐものではありません．
+
+### HTTPSと独自CA証明書
+
+標準のsystemdサービスは `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` を設定します．研究室内の独自CAはOSの信頼ストアに登録してください．Web検索とWeb本文取得はPythonの標準SSLコンテキストを明示的に使用し，環境変数によるHTTPプロキシは使用しません．証明書検証とホスト名検証は有効のままです．

@@ -2,6 +2,7 @@
 import asyncio
 import ipaddress
 import socket
+import ssl
 import httpx
 
 MAX_BYTES=5*1024*1024
@@ -28,7 +29,7 @@ async def fetch(args, settings):
         for hop in range(6):
             original,pinned,host=await pin(url)
             # New client per hop prevents connection reuse across different TLS hostnames.
-            async with httpx.AsyncClient(timeout=settings['timeout'],trust_env=False,follow_redirects=False) as client:
+            async with httpx.AsyncClient(timeout=settings['timeout'],trust_env=False,verify=ssl.create_default_context(),follow_redirects=False) as client:
                 async with client.stream('GET',pinned,headers={'Host':original.netloc.decode('ascii'),'User-Agent':'OpenAI-Compat-Gateway/1.0','Accept-Encoding':'identity'},extensions={'sni_hostname':host}) as response:
                     if response.status_code in (301,302,303,307,308):
                         url=str(original.join(response.headers['location'])); continue

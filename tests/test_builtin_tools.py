@@ -1,6 +1,7 @@
 import asyncio
 import json
 import socket
+import ssl
 from types import SimpleNamespace
 import httpx
 import pytest
@@ -44,7 +45,13 @@ async def test_search(monkeypatch):
     def upstream(req):
         assert req.url.path=='/search' and req.url.params['format']=='json' and req.url.params['q']=='AI'
         return httpx.Response(200,json={'results':[{'title':'AI','url':'https://example.com','content':'test'}]})
-    monkeypatch.setattr(httpx,'AsyncClient',lambda **kw:real(transport=httpx.MockTransport(upstream),**kw))
+    def client_factory(**kw):
+        assert kw['trust_env'] is False
+        assert isinstance(kw['verify'], ssl.SSLContext)
+        assert kw['verify'].verify_mode == ssl.CERT_REQUIRED
+        assert kw['verify'].check_hostname
+        return real(transport=httpx.MockTransport(upstream),**kw)
+    monkeypatch.setattr(httpx,'AsyncClient',client_factory)
     result,_=await bt.execute('web_search',{'query':'AI'},bt.validate_settings('web_search',{'url':'http://searx.local','enabled':True}))
     assert json.loads(result)['structuredContent']['results'][0]['title']=='AI'
 
@@ -93,7 +100,13 @@ async def test_fetch_pinned_and_redirect(monkeypatch):
         assert req.extensions['sni_hostname']=='example.com'
         if req.url.path=='/redirect': return httpx.Response(302,headers={'location':'https://private.local/'})
         return httpx.Response(200,headers={'content-type':'text/plain; charset=utf-8'},text='hello world')
-    monkeypatch.setattr(httpx,'AsyncClient',lambda **kw:real(transport=httpx.MockTransport(upstream),**kw))
+    def client_factory(**kw):
+        assert kw['trust_env'] is False
+        assert isinstance(kw['verify'], ssl.SSLContext)
+        assert kw['verify'].verify_mode == ssl.CERT_REQUIRED
+        assert kw['verify'].check_hostname
+        return real(transport=httpx.MockTransport(upstream),**kw)
+    monkeypatch.setattr(httpx,'AsyncClient',client_factory)
     settings=bt.validate_settings('web_fetch',{})
     result,_=await bt.execute('web_fetch',{'url':'https://example.com/'},settings)
     assert json.loads(result)['structuredContent']['content']=='hello world'

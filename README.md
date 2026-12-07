@@ -13,7 +13,7 @@ Developed by TAKAGO LAB, Kanazawa Institute of Technology. Not an official OpenA
 
 - Integration of OpenAI-compatible backends, public model IDs, and API key access control.
 - **Voice profiles (Voices):** map public voice IDs to upstream voice IDs and configure extra synthesis parameters, shared by standard TTS and Realtime.
-- **Realtime API (WebSocket):** virtual models combining VAD, STT, LLM and TTS for voice conversations, text conversations and transcription, with basic function calling and administrator-registered MCP tool execution (initial implementation).
+- **Realtime API (WebSocket):** virtual models combining VAD, STT, LLM and TTS for voice conversations, text conversations and transcription, with basic function calling and automatic execution of built-in tools (time, calculation, web search and more) and administrator-registered MCP tools.
 - Browser-based test conversations with built-in browser AEC, and bilingual administration.
 
 See the [Realtime and Voices guide](REALTIME.md) for setup, official Python SDK and Open WebUI examples, and limitations. WebRTC is not supported.
@@ -55,13 +55,17 @@ Each Passthrough Key is linked to exactly **one registered backend**, regardless
 
 ## Installation
 
-Requires Linux, Python 3, and systemd.
+Requires Linux (e.g. Ubuntu or Linux Mint), Python 3 with venv support, Git, and systemd. On Ubuntu-based systems, install missing prerequisites with `sudo apt install git python3 python3-venv ca-certificates`.
 
 ```bash
 git clone https://github.com/takago/OpenAI-Compat-Gateway.git
 cd OpenAI-Compat-Gateway
 sudo ./install.sh
 ```
+
+The installer installs all runtime Python dependencies, including Realtime, MCP and Trafilatura, and starts the systemd service. No additional flags are required. Existing databases are preserved. The Silero ONNX model for server-side VAD must still be installed separately; see the [Realtime setup guide](REALTIME.md#installation-and-setup).
+
+The default service uses the OS CA trust store. Register private certificate authorities in the OS trust store before connecting to private HTTPS endpoints.
 
 Open `http://127.0.0.1:8765/admin`, set an administrator password (at least 12 characters), and sign in. Use HTTPS for remote access. Example Caddy configuration:
 
@@ -99,6 +103,16 @@ If exposing the admin test page through the same proxy, allow WebSocket Upgrade 
 The Backends and Models tabs display only standard endpoints used for integration. Custom endpoints are not enumerated. In the API Keys tab, a lime-colored **Passthrough** badge identifies keys that forward all permitted `/v1/` paths to a single backend.
 
 If the upstream requires authentication, configure its credential in backend settings. Upstream credentials are separate from client-facing gateway API keys.
+
+### Realtime and tools setup
+
+1. **Voices:** register public voice IDs as needed.
+2. **Tools → Built-in Tools:** configure and enable the desired tools. For web search, enter the SearXNG base URL (without `/search`) and ensure JSON output is enabled on SearXNG.
+3. **Tools → External MCP Servers:** register trusted MCP endpoints, discover their tools and explicitly allow execution.
+4. **Realtime:** configure STT, LLM, TTS and voice, then select the built-in tools and MCP servers to use. Use a function-calling-capable LLM.
+5. **API Test → Realtime:** verify the conversation and tool execution. External clients use an Integration Key permitting the Realtime model and WebSocket endpoint.
+
+See the [Realtime guide](REALTIME.md) for details.
 
 ### Managing keys
 
@@ -194,6 +208,10 @@ The admin interface supports **English and Japanese**. On first visit, it follow
 
 ## Built-in Realtime tools
 
-Install optional dependencies with `sudo ./install.sh --mcp --tools`. Basic time, calendar, calculator and SearXNG search do not require the MCP SDK. Configure and enable each tool under **Tools / Built-in Tools**, then select it in a Realtime profile. All built-ins default to disabled and existing profiles opt in explicitly.
+No additional package installation is required. Configure and enable each tool under **Tools / Built-in Tools**, then select it in a Realtime profile. All built-ins default to disabled and existing profiles opt in explicitly.
 
-Tools: `get_current_time` (IANA timezone), `get_calendar` (year/month), `calculate` (bounded arithmetic AST), `web_search` (SearXNG base URL, JSON API), `web_fetch` (Trafilatura HTML extraction or plain text). Configure SearXNG using its base URL, not `/search`. Queries are sent to search engines. Public web fetch pins a validated public IP, checks redirects, uses standard HTTP(S) ports, and limits downloads to 5 MiB and output to 12,000 characters. Compressed responses, PDFs and browser rendering are not supported. The admin Test action uses saved settings even for disabled tools. `--tools` installs Trafilatura.
+Tools: `get_current_time` (IANA timezone), `get_calendar` (year/month), `calculate` (bounded arithmetic AST), `web_search` (SearXNG base URL, JSON API), `web_fetch` (Trafilatura HTML extraction or plain text). Configure SearXNG using its base URL, not `/search`. Queries are sent to search engines. Public web fetch pins a validated public IP, checks redirects, uses standard HTTP(S) ports, and limits downloads to 5 MiB and output to 12,000 characters. Compressed responses, PDFs and browser rendering are not supported. The admin Test action uses saved settings even for disabled tools. Trafilatura is installed by default.
+
+### HTTPS and private certificate authorities
+
+The default systemd service sets `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`. Register private CAs in the OS trust store. Web search and web fetch explicitly use the Python default SSL context without environment-derived HTTP proxies. Certificate and hostname verification remain enabled.

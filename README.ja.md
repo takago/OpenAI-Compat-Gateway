@@ -13,7 +13,7 @@
 
 - 複数のOpenAI互換バックエンドの統合，公開モデルIDの管理，APIキーによるアクセス制御．
 - **音声プロファイル（Voices）**：公開音声IDとバックエンド音声IDの対応付け，発声スタイル等の追加パラメータの管理．通常のTTSとRealtimeで共通利用できます．
-- **Realtime API（WebSocket版）**：VAD・STT・LLM・TTSを組み合わせた仮想モデルによる音声対話，テキスト対話，音声認識．Function Callingの基本機能と，管理者が登録した外部MCPサーバの自動実行にも対応します（初期実装）．
+- **Realtime API（WebSocket版）**：VAD・STT・LLM・TTSを組み合わせた仮想モデルによる音声対話，テキスト対話，音声認識．Function Callingの基本機能と，内蔵ツール（時刻・計算・Web検索等）および外部MCPツールの自動実行に対応します．
 - ブラウザ内蔵AECを利用するテスト対話画面と，日本語・英語の管理画面．
 
 Realtimeのセットアップ，公式Python SDKおよびOpen WebUIからの利用方法，対応範囲は [Realtime・Voices利用ガイド](REALTIME.ja.md) を参照してください．WebRTCは未対応です．
@@ -55,13 +55,17 @@ APIキーには，OpenAI標準APIをモデル単位でまとめる**統合キー
 
 ## インストール
 
-Linux，Python 3，systemdを使用します．
+Linux（Ubuntu / Linux Mint等），Python 3（venv対応），Git，systemdを使用します．Ubuntu系では必要に応じて `sudo apt install git python3 python3-venv ca-certificates` を実行してください．
 
 ```bash
 git clone https://github.com/takago/OpenAI-Compat-Gateway.git
 cd OpenAI-Compat-Gateway
 sudo ./install.sh
 ```
+
+インストーラはRealtime，MCP，Trafilaturaを含む全実行時Python依存パッケージを導入し，systemdサービスを起動します．追加オプションは不要です．既存のデータベースは維持されます．サーバ側VADに必要なSilero ONNXモデルのみ別途配置してください（[手順](REALTIME.ja.md#更新とセットアップ)）．
+
+標準サービスはOSのCA証明書ストアを使用します．独自CAを使用する場合はOSの信頼ストアに登録してください．
 
 `http://127.0.0.1:8765/admin` にアクセスし，管理者パスワード（12文字以上）を設定します．外部公開時はHTTPSを使用してください．例えばCaddyでは次のように設定できます．
 
@@ -99,6 +103,16 @@ sudo systemctl reload apache2
 バックエンド・モデルタブには，統合に利用するOpenAI標準エンドポイントだけを表示します．独自エンドポイントは検出・登録せず，パススルーキーで `/v1/` 以下のAPIをそのまま中継します．APIキータブのライム色の「パススルー」バッジで区別できます．
 
 上流サーバが別途認証を要求する場合は，バックエンド設定にその認証情報を登録します．ゲートウェイがクライアントへ発行するAPIキーとは別のものです．
+
+### Realtime・ツールの設定
+
+1. **Voices**：必要に応じて公開音声IDを登録します．
+2. **Tools → Built-in Tools**：利用する内蔵ツールを設定・有効化します．Web検索にはSearXNGのベースURL（`/search` は付けない）を登録し，JSON出力を有効にしたSearXNGを使用します．
+3. **Tools → External MCP Servers**：必要な外部MCPサーバを登録し，ツール一覧を取得して実行を許可します．
+4. **Realtime**：STT・LLM・TTS・音声を設定し，利用する内蔵ツールとMCPサーバを選択します．LLMはFunction Calling対応モデルを使用します．
+5. **API Test → Realtime**：管理者用テスト対話で動作を確認します．外部クライアントではRealtimeモデルとWebSocket利用を許可した統合キーを使用します．
+
+詳細は[利用ガイド](REALTIME.ja.md)を参照してください．
 
 ### APIキーの管理
 
@@ -194,7 +208,7 @@ MIT License．Copyright (c) 2026 TAKAGO LAB．
 
 ## 内蔵ツール（Realtime）
 
-`sudo ./install.sh --mcp --tools` で外部MCPとWeb本文抽出の追加依存関係を導入できます．MCP SDKなしでも時刻・カレンダー・計算・SearXNG検索を利用できます．管理画面の Tools → Built-in Tools の設定で各ツールを有効にし，Realtimeプロファイルで使用するツールを選択してください．既存プロファイルでは未選択，全ツールは初期無効です．
+追加のパッケージ導入は不要です．管理画面の Tools → Built-in Tools の設定で各ツールを有効にし，Realtimeプロファイルで使用するツールを選択してください．既存プロファイルでは未選択，全ツールは初期無効です．
 
 - `get_current_time`：既定 Asia/Tokyo，IANAタイムゾーン指定可．
 - `get_calendar`：year，month（必須）．
@@ -202,4 +216,8 @@ MIT License．Copyright (c) 2026 TAKAGO LAB．
 - `web_search`：SearXNGのベースURL（例 http://searxng.local:8080）を登録し，JSON検索を使用．query，language，categories（カンマ区切り），time_range，max_resultsを指定可能．検索語は外部検索エンジンに送られます．
 - `web_fetch`：urlを指定．TrafilaturaによるHTML本文抽出，またはプレーンテキスト取得．公開HTTP(S)の標準ポートのみ，内部IP・リダイレクト先の検査，DNS解決済みIPへの固定接続，最大5 MiB，最大12,000文字．圧縮レスポンス，PDF，JavaScript実行は非対応．
 
-各ツールの「テスト」で保存済み設定を用いた単体実行が可能です（管理者のみ，無効設定でも試験可能）．SearXNG設定を保存してからテストしてください．Web本文抽出には --tools が必要です．外部MCP登録は以前のまま使用できます．
+各ツールの「テスト」で保存済み設定を用いた単体実行が可能です（管理者のみ，無効設定でも試験可能）．SearXNG設定を保存してからテストしてください．Web本文抽出用のTrafilaturaは標準で導入されます．外部MCP登録は以前のまま使用できます．
+
+### HTTPSと独自CA証明書
+
+標準のsystemdサービスは `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` を設定します．研究室内の独自CAはOSの信頼ストアに登録してください．Web検索とWeb本文取得はPythonの標準SSLコンテキストを明示的に使用し，環境変数によるHTTPプロキシは使用しません．証明書検証とホスト名検証は有効のままです．

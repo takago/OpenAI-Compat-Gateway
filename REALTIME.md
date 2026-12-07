@@ -6,11 +6,10 @@ The gateway provides a cascade-based Realtime engine, combining independently de
 
 ## Installation and setup
 
-Back up the SQLite database using the administration dashboard before upgrading. The installer preserves the existing database. Install optional Realtime dependencies and the Silero VAD model:
+Back up the SQLite database using the administration dashboard before upgrading. The installer preserves the existing database. The installer includes all runtime Python dependencies (Realtime, MCP and Trafilatura). The Silero VAD model is still installed separately:
 
 ```bash
 sudo ./install.sh
-sudo /opt/openai-compat-gateway/.venv/bin/pip install -r /opt/openai-compat-gateway/requirements-realtime.txt
 curl -fL https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx -o silero_vad.onnx
 sudo install -m 0644 silero_vad.onnx /opt/openai-compat-gateway/silero_vad.onnx
 sudo systemctl restart openai-compat-gateway
@@ -142,9 +141,7 @@ Replace the URL and model ID. Conversation history is session-local and is not a
 
 ## MCP server integration (initial implementation)
 
-Install the optional MCP SDK and schema-validation dependencies with `sudo ./install.sh --mcp`, or, after deploying this version, install `/opt/openai-compat-gateway/requirements-mcp.txt` in the service virtual environment and restart the service.
-
-Register a trusted Streamable HTTP endpoint in **MCP Servers**, inspect its tools with **Tools**, explicitly allow selected tools (or opt in to all tools), enable the server, and assign it to a Realtime profile. A Bearer token can be provided via a named environment variable in the Gateway service environment. The token value is not stored in the database or exposed by the admin API. All tools are denied by default. Profiles without MCP assignments retain the legacy response path; standard HTTP APIs are unchanged.
+Register a trusted Streamable HTTP endpoint in **Tools → External MCP Servers**, inspect its tools with **Tools**, explicitly allow selected tools (or opt in to all tools), enable the server, and assign it to a Realtime profile. A Bearer token can be provided via a named environment variable in the Gateway service environment. The token value is not stored in the database or exposed by the admin API. All tools are denied by default. Profiles with neither built-in tools nor MCP assignments retain the legacy response path; standard HTTP APIs are unchanged.
 
 The conversation LLM must support Chat Completions function calling. The Gateway discovers tools, maps their names to unique upstream function names, executes allowed calls, inserts results into the conversation, and continues text/audio generation in the same response. Client-owned `function` calls are still emitted for client execution; when mixed with MCP calls, the client must submit all function outputs before sending `response.create`.
 
@@ -197,4 +194,10 @@ The gateway extension `speech_start_ms` (profile and `session.audio.input.turn_d
 
 ## Built-in tools
 
+Configure and enable tools in **Tools → Built-in Tools**, then select them in the Realtime profile. For SearXNG, enter the base URL without `/search`, save settings, and run the single-tool test.
+
 Select names in the Realtime profile `builtin_tools` array and enable them individually in admin settings. Admin endpoints `POST /admin/api/builtin-tools/{name}` (settings) and `POST /admin/api/builtin-tools/{name}/test` (JSON arguments, saved settings) require admin authentication and CSRF. Built-ins are exposed to the upstream model as `builtin__` functions; the Gateway reuses `mcp_call` events with `server_label: builtin` as a local extension, not an actual MCP connection. The client does not submit tool results. Built-ins and external MCP share the eight-round and sixteen-call limits. Profiles selecting built-ins have a 120-second cumulative tool execution budget, excluding discovery, LLM and TTS. External content is untrusted; prompt injection is not fully prevented.
+
+### HTTPS and private certificate authorities
+
+The default systemd service sets `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`. Register private CAs in the OS trust store. Web search and web fetch explicitly use the Python default SSL context without environment-derived HTTP proxies. Certificate and hostname verification remain enabled.

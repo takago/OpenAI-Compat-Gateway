@@ -1,5 +1,6 @@
 import asyncio
 import json
+import ssl
 import httpx
 
 async def search(args, settings):
@@ -10,7 +11,7 @@ async def search(args, settings):
         if args.get(key): params[key]=args[key]
     count=args.get('max_results',settings['max_results'])
     async with asyncio.timeout(settings['timeout']):
-        async with httpx.AsyncClient(timeout=settings['timeout'],follow_redirects=False,trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=settings['timeout'],follow_redirects=False,trust_env=False,verify=ssl.create_default_context()) as client:
             async with client.stream('GET',url+'/search',params=params,headers={'Accept-Encoding':'identity'}) as response:
                 response.raise_for_status()
                 if response.headers.get('content-encoding','identity').lower()!='identity': raise ValueError('Unexpected compressed response')
