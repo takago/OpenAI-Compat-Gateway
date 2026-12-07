@@ -1,4 +1,7 @@
 """Map registered MCP tools to upstream Chat Completions functions."""
+import copy
+import os
+import time
 import hashlib
 import json
 import re
@@ -26,6 +29,32 @@ def configured_servers(store, profile, cfg):
             raise ValueError('allowed_tools must be a list of names')
         selected.append((s,allowed))
     return selected
+
+
+# Short-lived, session-local schema cache. Never cache permissions or results.
+DISCOVERY_TTL = 30.0
+
+
+async def cached_tools(session, server):
+    cache = getattr(session, '_mcp_discovery_cache', None)
+    if cache is None:
+        cache = session._mcp_discovery_cache = {}
+    now = time.monotonic()
+    for key, entry in list(cache.items()):
+        if entry[0] <= now:
+            del cache[key]
+    credential = os.getenv(server.get('key_env') or '', '')
+    fingerprint = hashlib.sha256((json.dumps(server, sort_keys=True) + '\0' + credential).encode()).digest()
+    key = server['id']
+    entry = cache.get(key)
+    if entry and entry[1] == fingerprint:
+        return copy.deepcopy(entry[2])
+    cache.pop(key, None)
+    tools = await mcp_client.list_tools(server)
+    if len(cache) >= 32:
+        cache.pop(next(iter(cache)))
+    cache[key] = (time.monotonic() + DISCOVERY_TTL, fingerprint, copy.deepcopy(tools))
+    return tools
 
 
 async def discover(session,cfg,functions):
@@ -62,7 +91,7 @@ async def discover(session,cfg,functions):
         if not session.mcp_authorize(): raise ValueError('Realtime authorization expired')
         await session.event('mcp_list_tools.in_progress',item_id=iid)
         try:
-            tools=await mcp_client.list_tools(server)
+            tools=await cached_tools(session,server)
             visible=[]
             for t in tools:
                 name=t['name']

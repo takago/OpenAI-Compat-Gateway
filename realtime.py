@@ -583,73 +583,77 @@ class Session:
                         await self.event('response.output_audio_transcript.delta',**common,delta=sentence); spoken+=sentence
                         for i in range(0,len(raw),4800):await self.event('response.output_audio.delta',**common,delta=base64.b64encode(raw[i:i+4800]).decode())
                 async with asyncio.TaskGroup() as group:
-                    group.create_task(generate()); group.create_task(synth())
-                if not calls:
-                    if message_started:self.history.append({'id':iid,'role':'assistant','content':text})
-                    break
-                # Store the upstream alias and call ID separately from the public MCP item.
-                records=[]; call_ids=set()
-                for oi,obj,started in calls.values():
-                    if not obj['name']:raise ValueError('Missing tool name')
-                    alias=obj['name']; call_id=obj['call_id']
-                    if mapping:
-                        if alias not in {t['function']['name'] for t in tools}:raise ValueError('Unregistered tool')
-                        if call_id in call_ids or any(c['id']==call_id for h in self.history for c in h.get('tool_calls',[])):
-                            call_id=uid('call'); obj['call_id']=call_id
-                        call_ids.add(call_id)
-                    records.append((oi,obj,started,alias,call_id))
-                has_mcp=any(alias in mapping for _,_,_,alias,_ in records)
-                if has_mcp:
-                    total_calls+=len(records)
-                    if round_no>=8 or total_calls>16:raise ValueError('MCP tool execution limit exceeded')
-                history_id=next(iter(calls.values()))[1]['id']
-                self.history.append({'id':history_id,'role':'assistant','content':text or None,'tool_calls':[{'id':call_id,'type':'function','function':{'name':alias,'arguments':obj['arguments']}} for _,obj,_,alias,call_id in records]})
-                self.mcp_call_ids.update(call_id for _,_,_,alias,call_id in records if alias in mapping)
-                self.pending_client_calls.update(call_id for _,_,_,alias,call_id in records if alias not in mapping)
-                # Close spoken output before executing a potentially slow external tool.
-                if has_mcp: await finish_message('completed')
-                for oi,obj,started,alias,call_id in records:
-                    ev={'item_id':obj['id'],'output_index':oi}
-                    if alias in mapping:
-                        server,name,_=mapping[alias]
-                        obj.update(type='mcp_call',server_label=server['id'],name=name); obj.pop('call_id',None)
-                        await self.event('response.output_item.added',response_id=rid,output_index=oi,item={**obj,'arguments':''}); announced.add(obj['id'])
-                        await self.event('response.mcp_call_arguments.delta',response_id=rid,**ev,delta=obj['arguments'])
-                        await self.event('response.mcp_call_arguments.done',response_id=rid,**ev,arguments=obj['arguments'])
-                        await self.event('response.mcp_call.in_progress',**ev)
-                        try:
-                            try: signature=(alias,json.dumps(json.loads(obj['arguments']),sort_keys=True,ensure_ascii=False))
-                            except ValueError: signature=(alias,obj['arguments'])
-                            if signature in failed_calls:
-                                result,failed=json.dumps({'isError':True,'error':'Identical failed MCP call was not retried'}),True
-                            else:
-                                started_at=time.monotonic()
-                                try:
-                                    if self.p.get('builtin_tools'):
-                                        async with asyncio.timeout(max(0,120-tool_seconds)):
+                    synthesis=group.create_task(synth())
+                    await generate()
+                    if not calls:
+                        await synthesis
+                        if message_started:self.history.append({'id':iid,'role':'assistant','content':text})
+                        break
+                    # Store the upstream alias and call ID separately from the public MCP item.
+                    records=[]; call_ids=set()
+                    for oi,obj,started in calls.values():
+                        if not obj['name']:raise ValueError('Missing tool name')
+                        alias=obj['name']; call_id=obj['call_id']
+                        if mapping:
+                            if alias not in {t['function']['name'] for t in tools}:raise ValueError('Unregistered tool')
+                            if call_id in call_ids or any(c['id']==call_id for h in self.history for c in h.get('tool_calls',[])):
+                                call_id=uid('call'); obj['call_id']=call_id
+                            call_ids.add(call_id)
+                        records.append((oi,obj,started,alias,call_id))
+                    has_mcp=any(alias in mapping for _,_,_,alias,_ in records)
+                    if has_mcp:
+                        total_calls+=len(records)
+                        if round_no>=8 or total_calls>16:raise ValueError('MCP tool execution limit exceeded')
+                    history_id=next(iter(calls.values()))[1]['id']
+                    self.history.append({'id':history_id,'role':'assistant','content':text or None,'tool_calls':[{'id':call_id,'type':'function','function':{'name':alias,'arguments':obj['arguments']}} for _,obj,_,alias,call_id in records]})
+                    self.mcp_call_ids.update(call_id for _,_,_,alias,call_id in records if alias in mapping)
+                    self.pending_client_calls.update(call_id for _,_,_,alias,call_id in records if alias not in mapping)
+                    # Audio synthesis continues while server-owned calls execute.
+                    # Finish the audio item before starting the next LLM round.
+                    for oi,obj,started,alias,call_id in records:
+                        ev={'item_id':obj['id'],'output_index':oi}
+                        if alias in mapping:
+                            server,name,_=mapping[alias]
+                            obj.update(type='mcp_call',server_label=server['id'],name=name); obj.pop('call_id',None)
+                            await self.event('response.output_item.added',response_id=rid,output_index=oi,item={**obj,'arguments':''}); announced.add(obj['id'])
+                            await self.event('response.mcp_call_arguments.delta',response_id=rid,**ev,delta=obj['arguments'])
+                            await self.event('response.mcp_call_arguments.done',response_id=rid,**ev,arguments=obj['arguments'])
+                            await self.event('response.mcp_call.in_progress',**ev)
+                            try:
+                                try: signature=(alias,json.dumps(json.loads(obj['arguments']),sort_keys=True,ensure_ascii=False))
+                                except ValueError: signature=(alias,obj['arguments'])
+                                if signature in failed_calls:
+                                    result,failed=json.dumps({'isError':True,'error':'Identical failed MCP call was not retried'}),True
+                                else:
+                                    started_at=time.monotonic()
+                                    try:
+                                        if self.p.get('builtin_tools'):
+                                            async with asyncio.timeout(max(0,120-tool_seconds)):
+                                                result,failed=await realtime_tools.execute(self,mapping[alias],obj['arguments'])
+                                        else:
                                             result,failed=await realtime_tools.execute(self,mapping[alias],obj['arguments'])
-                                    else:
-                                        result,failed=await realtime_tools.execute(self,mapping[alias],obj['arguments'])
-                                except TimeoutError:
-                                    result,failed=json.dumps({'isError':True,'error':'Tool execution time budget exceeded; execution may have occurred'}),True
-                                finally: tool_seconds+=time.monotonic()-started_at
-                                if failed:failed_calls.add(signature)
-                        except asyncio.CancelledError:
-                            self.append_tool_result({'id':uid('item'),'role':'tool','tool_call_id':call_id,'content':json.dumps({'isError':True,'error':'Cancelled; execution may have occurred'})})
-                            raise
-                        self.append_tool_result({'id':uid('item'),'role':'tool','tool_call_id':call_id,'content':result})
-                        obj['output']=result; obj['status']='completed'
-                        if failed: obj['error']={'type':'mcp_protocol_error','message':'MCP tool failed'}
-                        await self.event('response.mcp_call.failed' if failed else 'response.mcp_call.completed',**ev)
-                        await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj); finished.add(obj['id'])
-                    else:
-                        if not started:
-                            await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj)); announced.add(obj['id'])
-                            if mapping and obj['arguments']:await self.event('response.function_call_arguments.delta',response_id=rid,**ev,call_id=call_id,delta=obj['arguments'])
-                        else: announced.add(obj['id'])
-                        await self.event('response.function_call_arguments.done',response_id=rid,**ev,call_id=call_id,name=alias,arguments=obj['arguments'])
-                # Client-side functions remain client-owned. Wait for a new response.create.
-                if not has_mcp or any(alias not in mapping for _,_,_,alias,_ in records):break
+                                    except TimeoutError:
+                                        result,failed=json.dumps({'isError':True,'error':'Tool execution time budget exceeded; execution may have occurred'}),True
+                                    finally: tool_seconds+=time.monotonic()-started_at
+                                    if failed:failed_calls.add(signature)
+                            except asyncio.CancelledError:
+                                self.append_tool_result({'id':uid('item'),'role':'tool','tool_call_id':call_id,'content':json.dumps({'isError':True,'error':'Cancelled; execution may have occurred'})})
+                                raise
+                            self.append_tool_result({'id':uid('item'),'role':'tool','tool_call_id':call_id,'content':result})
+                            obj['output']=result; obj['status']='completed'
+                            if failed: obj['error']={'type':'mcp_protocol_error','message':'MCP tool failed'}
+                            await self.event('response.mcp_call.failed' if failed else 'response.mcp_call.completed',**ev)
+                            await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj); finished.add(obj['id'])
+                        else:
+                            if not started:
+                                await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj)); announced.add(obj['id'])
+                                if mapping and obj['arguments']:await self.event('response.function_call_arguments.delta',response_id=rid,**ev,call_id=call_id,delta=obj['arguments'])
+                            else: announced.add(obj['id'])
+                            await self.event('response.function_call_arguments.done',response_id=rid,**ev,call_id=call_id,name=alias,arguments=obj['arguments'])
+                    await synthesis
+                    if has_mcp: await finish_message('completed')
+                    # Client-side functions remain client-owned. Wait for a new response.create.
+                    if not has_mcp or any(alias not in mapping for _,_,_,alias,_ in records):break
         except asyncio.CancelledError: status='cancelled'; self.finishing=True; self.pending_client_calls.clear()
         except Exception as exc:
             status='failed'; self.finishing=True; self.pending_client_calls.clear(); self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); await self.error('Response generation failed (LLM, TTS or tools)' if (self.p.get('mcp_servers') or self.p.get('builtin_tools')) else 'Response generation failed (LLM or TTS)')

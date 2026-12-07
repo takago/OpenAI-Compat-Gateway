@@ -223,3 +223,47 @@ async def test_sdk_adapter_pagination_and_content(tmp_path,monkeypatch):
     result,failed=await mcp_client.call_tool(server,'echo',{'value':'x'});assert not failed
     assert json.loads(result)=={'content':[{'type':'text','text':'hi'},{'type':'image','omitted':True}],'isError':False,'structuredContent':{'ok':True}}
     with pytest.raises(ValueError):await mcp_client.call_tool(server,'other',{})
+
+
+@pytest.mark.asyncio
+async def test_tool_runs_while_tts_pending(tmp_path,monkeypatch):
+    store,profile,_=registry(tmp_path); events=[]; tts_started=asyncio.Event(); tool_started=asyncio.Event(); requests=[]
+    async def discover(server): return [TOOL]
+    async def execute(server,name,args):
+        await asyncio.wait_for(tts_started.wait(),2)
+        tool_started.set()
+        return '{"ok":true}',False
+    monkeypatch.setattr(mcp_client,'list_tools',discover)
+    monkeypatch.setattr(mcp_client,'call_tool',execute)
+    async def upstream(req):
+        if req.url.path.endswith('/audio/speech'):
+            tts_started.set()
+            await asyncio.wait_for(tool_started.wait(),2)
+            return httpx.Response(200,content=b'\0\0'*240)
+        requests.append(req)
+        return stream({'content':'調べます．'},call()) if len(requests)==1 else stream({'content':'完了．'})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        s=make_session(client,store,profile,events);s.config['output_modalities']=['audio']
+        await asyncio.wait_for(s.respond(),5)
+    assert tool_started.is_set() and len(requests)==2
+    assert events[-1]['response']['status']=='completed'
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_policy_and_expiration(tmp_path,monkeypatch):
+    import realtime_tools
+    store,profile,server=registry(tmp_path); calls=[]
+    async def discover(s): calls.append(s); return [TOOL]
+    monkeypatch.setattr(mcp_client,'list_tools',discover)
+    session=SimpleNamespace()
+    first=await realtime_tools.cached_tools(session,server)
+    first[0]={'name':'modified'}
+    assert await realtime_tools.cached_tools(session,server)==[TOOL]
+    assert len(calls)==1
+    changed={**server,'allowed_tools':[]}
+    await realtime_tools.cached_tools(session,changed)
+    assert len(calls)==2
+    entry=session._mcp_discovery_cache[server['id']]
+    session._mcp_discovery_cache[server['id']]=(0,*entry[1:])
+    await realtime_tools.cached_tools(session,changed)
+    assert len(calls)==3

@@ -201,3 +201,7 @@ Select names in the Realtime profile `builtin_tools` array and enable them indiv
 ### HTTPS and private certificate authorities
 
 The default systemd service sets `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`. Register private CAs in the OS trust store. Web search and web fetch explicitly use the Python default SSL context without environment-derived HTTP proxies. Certificate and hostname verification remain enabled.
+
+### Tool execution latency
+
+Server-owned tools start once the LLM finishes generating their arguments, overlapping with TTS for preceding speech. The next inference round waits for both tool execution and preceding audio delivery to preserve audio order. External MCP tool definitions are cached for 30 seconds within each Realtime session. Configuration or credential changes trigger fresh discovery, and execution-time authorization checks remain in place. Administrative discovery bypasses this cache. MCP connections are still established per call, and tools execute sequentially.
