@@ -267,3 +267,63 @@ async def test_discovery_cache_policy_and_expiration(tmp_path,monkeypatch):
     session._mcp_discovery_cache[server['id']]=(0,*entry[1:])
     await realtime_tools.cached_tools(session,changed)
     assert len(calls)==3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('with_mcp',[False,True])
+async def test_argument_events_live(tmp_path,monkeypatch,with_mcp):
+    store,profile,_=registry(tmp_path); events=[]; executed=[]
+    install_mocks(monkeypatch,executed)
+    if not with_mcp: profile['mcp_servers']=[]
+    def fragment(idx,name='',arg='',cid=None):
+        tc={'index':idx,'function':{'name':name,'arguments':arg}}
+        if cid:tc['id']=cid
+        return tc
+    def packet(*calls):return ('data: '+json.dumps({'choices':[{'delta':{'tool_calls':calls}}]},ensure_ascii=False)+'\n\n').encode()
+    def deltas():return [e for e in events if e['type'].endswith('_arguments.delta')]
+    class Live(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield packet(fragment(0,'look','{"value":','client'))
+            assert not deltas()
+            yield packet(fragment(0,'up','"日本'))
+            assert [e['delta'] for e in deltas()]==['{"value":','"日本']
+            if with_mcp:
+                yield packet(fragment(1,'demo__','{"value":','server'))
+                yield packet(fragment(1,'echo','"MCP'))
+                assert [e['delta'] for e in deltas() if e['type'].startswith('response.mcp')]==['{"value":','"MCP']
+            yield packet(fragment(0,arg='語"}'))
+            if with_mcp:yield packet(fragment(1,arg='"}'))
+            assert not executed
+            assert not any(e['type'].endswith('_arguments.done') for e in events)
+            yield b'data: [DONE]\n\n'
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req:httpx.Response(200,stream=Live()))) as client:
+        s=make_session(client,store,profile,events);s.config['tools']=[{'type':'function','name':'lookup','parameters':SCHEMA}]
+        await s.respond()
+    assert events[-1]['response']['status']=='completed'
+    for obj in events[-1]['response']['output']:
+        iid=obj['id']; kind=obj['type']; oi=events[-1]['response']['output'].index(obj)
+        added=[e for e in events if e['type']=='response.output_item.added' and e['item']['id']==iid]
+        chunks=[e for e in deltas() if e['item_id']==iid]
+        done=[e for e in events if e['type']==f'response.{kind}_arguments.done' and e['item_id']==iid]
+        assert len(added)==len(done)==1 and added[0]['item']['arguments']==''
+        assert ''.join(e['delta'] for e in chunks)==done[0]['arguments']==obj['arguments']
+        assert all(e['output_index']==oi for e in chunks+done+added)
+        assert events.index(added[0])<events.index(chunks[0])<events.index(done[0])
+        if kind=='function_call':assert all(e['call_id']=='client' for e in chunks+done)
+    assert len(executed)==int(with_mcp)
+
+
+@pytest.mark.asyncio
+async def test_argument_cancel_before_stream_end(tmp_path,monkeypatch):
+    store,profile,_=registry(tmp_path);events=[];executed=[];waiting=asyncio.Event();install_mocks(monkeypatch,executed)
+    class Live(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield ('data: '+json.dumps({'choices':[{'delta':{'tool_calls':[{'index':0,'id':'c','function':{'name':'demo__echo','arguments':'{"value":'}}]}}]})+'\n\n').encode()
+            waiting.set();await asyncio.sleep(60)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req:httpx.Response(200,stream=Live()))) as client:
+        s=make_session(client,store,profile,events);await s.start_response();await asyncio.wait_for(waiting.wait(),3);await s.cancel()
+    assert not executed
+    assert events[-1]['response']['status']=='cancelled'
+    obj=events[-1]['response']['output'][0];assert obj['status']=='incomplete'
+    types=[e['type'] for e in events]
+    assert types.index('response.mcp_call_arguments.delta')<types.index('response.mcp_call_arguments.done')<types.index('response.output_item.done')<types.index('response.done')

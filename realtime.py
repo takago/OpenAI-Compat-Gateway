@@ -194,6 +194,85 @@ def chat_messages(history):
     return messages
 
 
+class ToolCallStream:
+    """Translate upstream argument fragments to stable Realtime output items."""
+    def __init__(self, session, rid, output, tools, mapping=None):
+        self.session=session; self.rid=rid; self.output=output
+        self.names={t['function']['name'] for t in tools}; self.mapping=mapping or {}
+        self.calls={}; self.ids={c['id'] for h in session.history for c in h.get('tool_calls',[])}
+
+    async def feed(self, tc):
+        idx=tc.get('index',0); fn=tc.get('function') or {}
+        if idx not in self.calls:
+            if self.mapping and len(self.calls)>=16: raise ValueError('Too many tool calls')
+            cid=tc.get('id') or uid('call')
+            if cid in self.ids: cid=uid('call')
+            self.ids.add(cid)
+            self.calls[idx]={'alias':'','cid':cid,'fragments':[], 'arguments':'', 'item':None,'oi':None,'done':False,'running':False}
+        c=self.calls[idx]
+        name=fn.get('name') or ''; arg=fn.get('arguments') or ''
+        if name:
+            if c['item'] is not None: raise ValueError('Tool name changed after announcement')
+            c['alias']+=name
+        if arg:
+            c['arguments']+=arg; c['fragments'].append(arg)
+            if self.mapping and len(c['arguments'].encode())>65536: raise ValueError('Tool arguments too large')
+        # A registered exact match is safe only if it cannot be a prefix of another name.
+        alias=c['alias']
+        if c['item'] is None and alias in self.names and not any(n!=alias and n.startswith(alias) for n in self.names):
+            await self.announce(c)
+        if c['item'] is not None: await self.flush(c)
+
+    def fields(self,c):
+        return {'response_id':self.rid,'item_id':c['item']['id'],'output_index':c['oi']}
+
+    async def announce(self,c):
+        alias=c['alias']
+        if alias not in self.names: raise ValueError('Unregistered or incomplete tool name')
+        obj={'id':uid('item'),'type':'function_call','status':'in_progress','call_id':c['cid'],'name':alias,'arguments':''}
+        if alias in self.mapping:
+            server,name,_=self.mapping[alias]
+            obj.update(type='mcp_call',server_label=server['id'],name=name); obj.pop('call_id')
+        oi=len(self.output)
+        await self.session.event('response.output_item.added',response_id=self.rid,output_index=oi,item=copy.deepcopy(obj))
+        c.update(item=obj,oi=oi); self.output.append(obj)
+
+    async def flush(self,c):
+        obj=c['item']; fields=self.fields(c); kind=obj['type']
+        if kind=='function_call': fields['call_id']=c['cid']
+        while c['fragments']:
+            fragment=c['fragments'][0]
+            await self.session.event('response.'+kind+'_arguments.delta',**fields,delta=fragment)
+            obj['arguments']+=fragment; c['fragments'].pop(0)
+
+    async def finish(self,c):
+        if c['done']: return
+        if c['item'] is None: await self.announce(c)
+        await self.flush(c)
+        obj=c['item']; fields=self.fields(c); kind=obj['type']
+        if kind=='function_call': fields.update(call_id=c['cid'],name=c['alias'])
+        await self.session.event('response.'+kind+'_arguments.done',**fields,arguments=obj['arguments'])
+        c['done']=True
+
+    async def seal(self):
+        for c in self.calls.values():
+            if c['item'] is None: await self.announce(c)
+            await self.flush(c)
+
+    async def finish_all(self):
+        for c in self.calls.values():
+            await self.finish(c)
+
+    async def abort(self):
+        # Unknown/ambiguous names never become public function items on interruption.
+        for c in self.calls.values():
+            if c['item'] is None: continue
+            await self.finish(c)
+            if c['running']:
+                await self.session.event('response.mcp_call.failed',item_id=c['item']['id'],output_index=c['oi'])
+                c['running']=False
+
+
 class Session:
     def __init__(self, app, store, upstream_key, p, send, vad_factory=Silero):
         self.app=app; self.store=store; self.upstream_key=upstream_key; self.p=p; self.send=send; self.vad_factory=vad_factory
@@ -202,7 +281,7 @@ class Session:
         self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt']},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'speech_start_ms':p.get('speech_start_ms',160),'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
         if not p['llm']: self.config.pop('output_modalities'); self.config.pop('instructions'); self.config['audio'].pop('output')
     def trace(self, direction, kind, data=None):
-        if not self.debug or kind in ('input_audio_buffer.append','response.output_audio.delta','response.output_audio_transcript.delta','response.output_text.delta','response.function_call_arguments.delta'): return
+        if not self.debug or kind in ('input_audio_buffer.append','response.output_audio.delta','response.output_audio_transcript.delta','response.output_text.delta','response.function_call_arguments.delta','response.mcp_call_arguments.delta'): return
         data=data or {}; ids={k:data[k] for k in ('response_id','item_id','output_index','content_index','previous_item_id','duration_ms','probability','transcript_chars','interrupt') if k in data and isinstance(data[k],(str,int,float,type(None)))}
         for k in ('response','item'):
             obj=data.get(k)
@@ -392,7 +471,7 @@ class Session:
         rid=uid('resp'); iid=uid('item'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; text=''; status='completed'
         part={'type':kind,**({'transcript':''} if mode=='audio' else {'text':''})}; item={'id':iid,'type':'message','role':'assistant','status':'in_progress','content':[part]}
         resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode]}
-        output=[]; calls={}; message_started=False; common={}; spoken=''; audio_done=False; transcript_done=False; text_done=False
+        output=[]; call_stream=None; message_started=False; common={}; spoken=''; audio_done=False; transcript_done=False; text_done=False
         async def start_message():
             nonlocal message_started,common
             if message_started:return
@@ -405,19 +484,22 @@ class Session:
             if cfg.get('instructions'):messages.insert(0,{'role':'system','content':cfg['instructions']})
             body=llm_body(self.p,mid,messages); tools,choice=tool_settings(cfg)
             if tools:body.update(tools=tools,tool_choice=choice)
+            call_stream=ToolCallStream(self,rid,output,tools)
             if isinstance(cfg.get('max_output_tokens'),int): body['max_tokens']=cfg['max_output_tokens']
             queue=asyncio.Queue(maxsize=8)
             async def generate():
                 nonlocal text
-                buf=''
+                buf=''; stream_complete=False
                 async with self.app.state.client.stream('POST',url+'/chat/completions',headers=h,json=body,timeout=120) as r:
                     await check_upstream(r, 'LLM')
                     async for line in r.aiter_lines():
                         if not line.startswith('data:'):continue
                         value=line[5:].strip()
-                        if value=='[DONE]':break
+                        if value=='[DONE]':
+                            stream_complete=True; break
                         choices=json.loads(value).get('choices',[])
                         if not choices:continue
+                        if choices[0].get('finish_reason')=='tool_calls': stream_complete=True
                         d=choices[0].get('delta',{}); delta=d.get('content') or ''
                         if delta:
                             await start_message(); text+=delta
@@ -427,17 +509,9 @@ class Session:
                                 sentences, buf = split_speech_sentences(buf)
                                 for sentence in sentences:
                                     await queue.put(sentence)
-                        for tc in d.get('tool_calls') or []:
-                            idx=tc.get('index',0); fn=tc.get('function') or {}
-                            if idx not in calls:
-                                obj={'id':uid('item'),'type':'function_call','status':'in_progress','call_id':tc.get('id') or uid('call'),'name':'','arguments':''}
-                                calls[idx]=(len(output),obj,False); output.append(obj)
-                            oi,obj,started=calls[idx]; obj['name']+=fn.get('name') or ''
-                            arg=fn.get('arguments') or ''
-                            if arg and not started:
-                                await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj)); calls[idx]=(oi,obj,True)
-                            obj['arguments']+=arg
-                            if arg:await self.event('response.function_call_arguments.delta',response_id=rid,item_id=obj['id'],output_index=oi,call_id=obj['call_id'],delta=arg)
+                        for tc in d.get('tool_calls') or []: await call_stream.feed(tc)
+                if call_stream.calls and not stream_complete: raise ValueError('Incomplete tool call stream')
+                await call_stream.seal()
                 if buf:await queue.put(buf)
                 await queue.put(None)
             async def synth():
@@ -456,16 +530,10 @@ class Session:
             if message_started:
                 if mode=='audio': await self.event('response.output_audio.done',**common); audio_done=True; await self.event('response.output_audio_transcript.done',**common,transcript=spoken); transcript_done=True; part['transcript']=spoken
                 else: await self.event('response.output_text.done',**common,text=text); text_done=True; part['text']=text
-            if calls:
-                for oi,obj,started in calls.values():
-                    if not obj['name']:raise ValueError('Missing tool name')
-                    if not started:
-                        await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj))
-                        for idx,entry in calls.items():
-                            if entry[1] is obj: calls[idx]=(oi,obj,True); break
-                    await self.event('response.function_call_arguments.done',response_id=rid,item_id=obj['id'],output_index=oi,call_id=obj['call_id'],name=obj['name'],arguments=obj['arguments'])
-                # One upstream assistant message may carry multiple tool calls.
-                self.history.append({'id':next(iter(calls.values()))[1]['id'],'role':'assistant','content':text or None,'tool_calls':[{'id':obj['call_id'],'type':'function','function':{'name':obj['name'],'arguments':obj['arguments']}} for _,obj,_ in calls.values()]})
+            if call_stream.calls:
+                records=list(call_stream.calls.values())
+                self.history.append({'id':records[0]['item']['id'],'role':'assistant','content':text or None,'tool_calls':[{'id':c['cid'],'type':'function','function':{'name':c['alias'],'arguments':c['item']['arguments']}} for c in records]})
+                await call_stream.finish_all()
             elif message_started:self.history.append({'id':iid,'role':'assistant','content':text})
         except asyncio.CancelledError: status='cancelled'; self.finishing=True
         except Exception as exc:
@@ -481,9 +549,8 @@ class Session:
                     else:
                         part['text']=text
                         if not text_done: await self.event('response.output_text.done',**common,text=text)
+                if call_stream is not None: await call_stream.abort()
                 for oi,obj in enumerate(output):
-                    if obj is not item and not any(o is obj and started for _,o,started in calls.values()):
-                        await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj))
                     obj['status']='completed' if status=='completed' else 'incomplete'
                     if obj is item:await self.event('response.content_part.done',**common,part=part)
                     await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj)
@@ -495,14 +562,13 @@ class Session:
         cfg=copy.deepcopy(cfg or self.config)
         rid=uid('resp'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; status='completed'
         resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode]}
-        output=[]; finished=set(); announced=set(); mapping={}; total_calls=0; failed_calls=set(); tool_seconds=0.0
-        calls={}; message_started=False; common={}; spoken=''; text=''; part={}; item=None; audio_done=False; transcript_done=False; text_done=False
+        output=[]; finished=set(); mapping={}; total_calls=0; failed_calls=set(); tool_seconds=0.0
+        call_stream=None; message_started=False; common={}; spoken=''; text=''; part={}; item=None; audio_done=False; transcript_done=False; text_done=False
         async def start_message():
             nonlocal message_started,common
             if message_started:return
             message_started=True; common={'response_id':rid,'item_id':iid,'output_index':len(output),'content_index':0}; output.append(item)
             await self.event('response.output_item.added',response_id=rid,output_index=common['output_index'],item={**item,'content':[]})
-            announced.add(iid)
             await self.event('response.content_part.added',**common,part=copy.deepcopy(part))
         async def finish_message(final_status):
             nonlocal audio_done,transcript_done,text_done
@@ -526,7 +592,7 @@ class Session:
                 mapping=await realtime_tools.discover(self,cfg,tools)
             if not tools and choice not in ('auto','none'): raise ValueError('No tools registered')
             for round_no in range(9):
-                iid=uid('item'); text=''; spoken=''; calls={}; message_started=False; common={}; audio_done=False; transcript_done=False; text_done=False
+                iid=uid('item'); text=''; spoken=''; call_stream=ToolCallStream(self,rid,output,tools,mapping); message_started=False; common={}; audio_done=False; transcript_done=False; text_done=False
                 part={'type':kind,**({'transcript':''} if mode=='audio' else {'text':''})}; item={'id':iid,'type':'message','role':'assistant','status':'in_progress','content':[part]}
                 messages=chat_messages(self.history)
                 if cfg.get('instructions'):messages.insert(0,{'role':'system','content':cfg['instructions']})
@@ -556,20 +622,9 @@ class Session:
                                     sentences, buf = split_speech_sentences(buf)
                                     for sentence in sentences:
                                         await queue.put(sentence)
-                            for tc in d.get('tool_calls') or []:
-                                idx=tc.get('index',0); fn=tc.get('function') or {}
-                                if idx not in calls:
-                                    if mapping and len(calls)>=16: raise ValueError('Too many tool calls')
-                                    obj={'id':uid('item'),'type':'function_call','status':'in_progress','call_id':tc.get('id') or uid('call'),'name':'','arguments':''}
-                                    calls[idx]=(len(output),obj,False); output.append(obj)
-                                oi,obj,started=calls[idx]; obj['name']+=fn.get('name') or ''
-                                arg=fn.get('arguments') or ''
-                                if arg and not started and not mapping:
-                                    await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj)); calls[idx]=(oi,obj,True)
-                                obj['arguments']+=arg
-                                if mapping and len(obj['arguments'].encode())>65536: raise ValueError('Tool arguments too large')
-                                if arg and not mapping:await self.event('response.function_call_arguments.delta',response_id=rid,item_id=obj['id'],output_index=oi,call_id=obj['call_id'],delta=arg)
-                    if mapping and calls and not stream_complete: raise ValueError('Incomplete tool call stream')
+                            for tc in d.get('tool_calls') or []: await call_stream.feed(tc)
+                    if call_stream.calls and not stream_complete: raise ValueError('Incomplete tool call stream')
+                    await call_stream.seal()
                     if buf:await queue.put(buf)
                     await queue.put(None)
                 async def synth():
@@ -585,40 +640,28 @@ class Session:
                 async with asyncio.TaskGroup() as group:
                     synthesis=group.create_task(synth())
                     await generate()
-                    if not calls:
+                    if not call_stream.calls:
                         await synthesis
                         if message_started:self.history.append({'id':iid,'role':'assistant','content':text})
                         break
                     # Store the upstream alias and call ID separately from the public MCP item.
-                    records=[]; call_ids=set()
-                    for oi,obj,started in calls.values():
-                        if not obj['name']:raise ValueError('Missing tool name')
-                        alias=obj['name']; call_id=obj['call_id']
-                        if mapping:
-                            if alias not in {t['function']['name'] for t in tools}:raise ValueError('Unregistered tool')
-                            if call_id in call_ids or any(c['id']==call_id for h in self.history for c in h.get('tool_calls',[])):
-                                call_id=uid('call'); obj['call_id']=call_id
-                            call_ids.add(call_id)
-                        records.append((oi,obj,started,alias,call_id))
+                    records=[(c['oi'],c['item'],c,c['alias'],c['cid']) for c in call_stream.calls.values()]
                     has_mcp=any(alias in mapping for _,_,_,alias,_ in records)
                     if has_mcp:
                         total_calls+=len(records)
                         if round_no>=8 or total_calls>16:raise ValueError('MCP tool execution limit exceeded')
-                    history_id=next(iter(calls.values()))[1]['id']
+                    history_id=records[0][1]['id']
                     self.history.append({'id':history_id,'role':'assistant','content':text or None,'tool_calls':[{'id':call_id,'type':'function','function':{'name':alias,'arguments':obj['arguments']}} for _,obj,_,alias,call_id in records]})
                     self.mcp_call_ids.update(call_id for _,_,_,alias,call_id in records if alias in mapping)
                     self.pending_client_calls.update(call_id for _,_,_,alias,call_id in records if alias not in mapping)
+                    await call_stream.finish_all()
                     # Audio synthesis continues while server-owned calls execute.
                     # Finish the audio item before starting the next LLM round.
-                    for oi,obj,started,alias,call_id in records:
+                    for oi,obj,call,alias,call_id in records:
                         ev={'item_id':obj['id'],'output_index':oi}
                         if alias in mapping:
-                            server,name,_=mapping[alias]
-                            obj.update(type='mcp_call',server_label=server['id'],name=name); obj.pop('call_id',None)
-                            await self.event('response.output_item.added',response_id=rid,output_index=oi,item={**obj,'arguments':''}); announced.add(obj['id'])
-                            await self.event('response.mcp_call_arguments.delta',response_id=rid,**ev,delta=obj['arguments'])
-                            await self.event('response.mcp_call_arguments.done',response_id=rid,**ev,arguments=obj['arguments'])
                             await self.event('response.mcp_call.in_progress',**ev)
+                            call['running']=True
                             try:
                                 try: signature=(alias,json.dumps(json.loads(obj['arguments']),sort_keys=True,ensure_ascii=False))
                                 except ValueError: signature=(alias,obj['arguments'])
@@ -643,13 +686,8 @@ class Session:
                             obj['output']=result; obj['status']='completed'
                             if failed: obj['error']={'type':'mcp_protocol_error','message':'MCP tool failed'}
                             await self.event('response.mcp_call.failed' if failed else 'response.mcp_call.completed',**ev)
+                            call['running']=False
                             await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj); finished.add(obj['id'])
-                        else:
-                            if not started:
-                                await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj)); announced.add(obj['id'])
-                                if mapping and obj['arguments']:await self.event('response.function_call_arguments.delta',response_id=rid,**ev,call_id=call_id,delta=obj['arguments'])
-                            else: announced.add(obj['id'])
-                            await self.event('response.function_call_arguments.done',response_id=rid,**ev,call_id=call_id,name=alias,arguments=obj['arguments'])
                     await synthesis
                     if has_mcp: await finish_message('completed')
                     # Client-side functions remain client-owned. Wait for a new response.create.
@@ -669,13 +707,9 @@ class Session:
                     else:
                         part['text']=text
                         if not text_done: await self.event('response.output_text.done',**common,text=text)
+                if call_stream is not None: await call_stream.abort()
                 for oi,obj in enumerate(output):
                     if obj['id'] in finished:continue
-                    if obj is not item and obj['id'] not in announced and not any(o is obj and started for _,o,started in calls.values()):
-                        # Do not expose a server-owned call as a client function on cancellation.
-                        if obj.get('name') in mapping:
-                            server,name,_=mapping[obj['name']]; obj.update(type='mcp_call',server_label=server['id'],name=name); obj.pop('call_id',None)
-                        await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj))
                     obj['status']='completed' if status=='completed' else 'incomplete'
                     if obj is item:await self.event('response.content_part.done',**common,part=part)
                     await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj)
