@@ -1,6 +1,9 @@
 """Local cascade Realtime engine. PCM16 mono 24 kHz; GA event subset."""
 import asyncio, base64, binascii, copy, io, json, logging, os, re, time, uuid, wave
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
+import mcp_client
+import realtime_tools
+import builtin_tools
 
 LOG = logging.getLogger('compat_gateway.realtime')
 
@@ -108,7 +111,14 @@ def validate_profile(store, kind, p):
     effort=p.get('reasoning_effort','auto')
     if effort == '': effort = 'auto'
     if effort not in REASONING_EFFORTS: raise HTTPException(400,'Invalid reasoning effort')
-    return dict(reasoning_effort=effort,id=p['id'],stt=p['stt'],llm=p.get('llm',''),tts=p.get('tts',''),voice=voice,threshold=threshold,silence_ms=silence,prefix_ms=prefix,speech_start_ms=speech_start,tts_rate=rate)
+    mcp_servers=p.get('mcp_servers',[])
+    if not isinstance(mcp_servers,list) or any(not isinstance(x,str) for x in mcp_servers) or len(mcp_servers)>16 or len(set(mcp_servers))!=len(mcp_servers): raise HTTPException(400,'Invalid MCP server list')
+    if mcp_servers and not p.get('llm'): raise HTTPException(400,'MCP requires an LLM')
+    if set(mcp_servers)-{s['id'] for s in mcp_client.servers(store)}: raise HTTPException(400,'Unknown MCP server')
+    selected=p.get('builtin_tools',[])
+    if not isinstance(selected,list) or any(not isinstance(x,str) or x not in builtin_tools.TOOLS for x in selected) or len(set(selected))!=len(selected): raise HTTPException(400,'Invalid built-in tool list')
+    if selected and not p.get('llm'): raise HTTPException(400,'Tools require an LLM')
+    return dict(builtin_tools=selected,mcp_servers=mcp_servers,reasoning_effort=effort,id=p['id'],stt=p['stt'],llm=p.get('llm',''),tts=p.get('tts',''),voice=voice,threshold=threshold,silence_ms=silence,prefix_ms=prefix,speech_start_ms=speech_start,tts_rate=rate)
 
 class Silero:
     """Per-session recurrent state; shared ONNX runtime session, CPU only."""
@@ -153,7 +163,8 @@ def tool_settings(config):
     if not isinstance(tools,list): raise ValueError('tools must be an array')
     names=set(); converted=[]
     for tool in tools:
-        if not isinstance(tool,dict) or tool.get('type')!='function': raise ValueError('Only function tools are supported')
+        if isinstance(tool,dict) and tool.get('type')=='mcp': continue
+        if not isinstance(tool,dict) or tool.get('type')!='function': raise ValueError('Only function and MCP tools are supported')
         name=tool.get('name')
         if not isinstance(name,str) or not name or name in names: raise ValueError('Invalid or duplicate function name')
         names.add(name)
@@ -163,7 +174,7 @@ def tool_settings(config):
         if choice.get('type')!='function' or choice.get('name') not in names: raise ValueError('Unknown selected function')
         choice={'type':'function','function':{'name':choice['name']}}
     elif choice not in ('auto','none','required'): raise ValueError('Invalid tool_choice')
-    if not tools and choice not in ('auto','none'): raise ValueError('No tools registered')
+    if not tools and choice not in ('auto','none') and not config.get('_profile_mcp'): raise ValueError('No tools registered')
     return converted,choice
 
 
@@ -187,7 +198,7 @@ class Session:
     def __init__(self, app, store, upstream_key, p, send, vad_factory=Silero):
         self.app=app; self.store=store; self.upstream_key=upstream_key; self.p=p; self.send=send; self.vad_factory=vad_factory
         self.vad=None; self.pending=bytearray(); self.buffer=bytearray(); self.active=False; self.voiced=0; self.quiet=0; self.clock=0; self.start=0; self.item=None
-        self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
+        self.mcp_call_ids=set(); self.pending_client_calls=set(); self.mcp_authorize=lambda: True; self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
         self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt']},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'speech_start_ms':p.get('speech_start_ms',160),'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
         if not p['llm']: self.config.pop('output_modalities'); self.config.pop('instructions'); self.config['audio'].pop('output')
     def trace(self, direction, kind, data=None):
@@ -202,6 +213,11 @@ class Session:
             await self.send({'type':kind,'event_id':uid('event'),**data})
             self.trace('TX',kind,data)
     async def error(self,message,event_id=None): await self.event('error',error={'type':'invalid_request_error','code':'invalid_request','message':str(message)[:300],'event_id':event_id})
+    def validate_tools(self,cfg):
+        tools,choice=tool_settings({**cfg,'_profile_mcp':bool(self.p.get('mcp_servers') or self.p.get('builtin_tools'))})
+        if self.p.get('mcp_servers') or any(isinstance(t,dict) and t.get('type')=='mcp' for t in cfg.get('tools',[])):
+            realtime_tools.configured_servers(self.store,self.p,cfg)
+        return tools,choice
     async def begin(self): await self.event('session.created',session=self.config)
     async def _cancel_locked(self):
         task=self.task
@@ -250,7 +266,7 @@ class Session:
                 if td is not None:
                     if td.get('type')!='server_vad': raise ValueError('Only server_vad or null is supported')
                     if not 0<float(td.get('threshold',.5))<1 or not 100<=int(td.get('silence_duration_ms',400))<=3000 or not 0<=int(td.get('prefix_padding_ms',300))<=1000 or not 32<=int(td.get('speech_start_ms',160))<=1000: raise ValueError('Invalid VAD settings')
-                tool_settings(new)
+                self.validate_tools(new)
                 self.voiced=0; self.config=new; await self.event('session.updated',session=new)
             elif t=='input_audio_buffer.append': await self.audio(base64.b64decode(e['audio'],validate=True))
             elif t=='input_audio_buffer.clear': self.buffer.clear(); self.pending.clear(); self.active=False; self.voiced=0; self.item=None; self.quiet=0; self.vad=None; await self.event('input_audio_buffer.cleared')
@@ -258,7 +274,8 @@ class Session:
             elif t=='response.cancel': await self.cancel()
             elif t=='response.create':
                 if not self.p['llm']: raise ValueError('Transcription-only session')
-                overrides=e.get('response') or {}; cfg=copy.deepcopy(self.config); merge(cfg,overrides); tool_settings(cfg)
+                if self.pending_client_calls: raise ValueError('Submit all pending function_call_output items before response.create')
+                overrides=e.get('response') or {}; cfg=copy.deepcopy(self.config); merge(cfg,overrides); self.validate_tools(cfg)
                 if cfg.get('output_modalities') not in (['audio'],['text']): raise ValueError('Unsupported output_modalities')
                 if overrides.get('conversation','auto')!='auto' or 'input' in overrides: raise ValueError('Custom response input/conversation not supported')
                 if self.asr_task: await asyncio.shield(self.asr_task)
@@ -269,19 +286,24 @@ class Session:
                 previous=self.history[-1]['id'] if self.history else None
                 if item.get('type')=='function_call_output':
                     call_id=item['call_id']; output=item['output']
+                    if call_id in self.mcp_call_ids: raise ValueError('MCP outputs are server-managed')
                     if not isinstance(output,str): raise ValueError('Function output must be a string')
                     if not any(c['id']==call_id for h in self.history for c in h.get('tool_calls',[])): raise ValueError('Unknown call_id')
                     if any(h.get('tool_call_id')==call_id for h in self.history): raise ValueError('Function output already submitted')
                     entry={'id':item['id'],'role':'tool','tool_call_id':call_id,'content':output}
+                    self.pending_client_calls.discard(call_id)
                 else:
                     role=item.get('role'); text=''.join(c.get('text','') for c in item.get('content',[]))
                     if role not in ('user','assistant','system') or not text: raise ValueError('Unsupported conversation item')
                     entry={'id':item['id'],'role':role,'content':text}
-                self.history.append(entry); await self.event('conversation.item.added',item=item,previous_item_id=previous); await self.event('conversation.item.done',item=item)
+                if entry['role']=='tool' and (self.p.get('mcp_servers') or self.p.get('builtin_tools')): self.append_tool_result(entry)
+                else: self.history.append(entry)
+                await self.event('conversation.item.added',item=item,previous_item_id=previous); await self.event('conversation.item.done',item=item)
             elif t=='conversation.item.truncate':
                 # Without word timing, discard the entire interrupted assistant turn rather than retain unplayed text.
                 self.history=[h for h in self.history if h['id']!=e['item_id']]; await self.event('conversation.item.truncated',item_id=e['item_id'],content_index=e['content_index'],audio_end_ms=e['audio_end_ms'])
             elif t=='conversation.item.delete':
+                self.pending_client_calls.difference_update(c['id'] for h in self.history if h['id']==e['item_id'] for c in h.get('tool_calls',[]))
                 self.history=[h for h in self.history if h['id']!=e['item_id']]; await self.event('conversation.item.deleted',item_id=e['item_id'])
             else: raise ValueError('Unsupported event: '+str(t))
         except (ValueError,KeyError,TypeError,HTTPException,binascii.Error) as ex: await self.error(getattr(ex,'detail',str(ex)),e.get('event_id'))
@@ -343,12 +365,29 @@ class Session:
             await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
             interrupt=td is not None and td.get('interrupt_response',True)
             self.trace('STATE','transcription_accepted',{'item_id':item,'transcript_chars':len(text),'interrupt':interrupt})
-            if self.p['llm'] and interrupt: await self.cancel()
-            if auto and self.p['llm']:
+            if self.p['llm'] and interrupt:
+                await self.cancel()
+                self.pending_client_calls.clear()
+            if auto and self.p['llm'] and not self.pending_client_calls:
                 await self.start_response(turn=turn,interrupt=interrupt)
         except asyncio.CancelledError: raise
         except Exception: await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error={'type':'server_error','code':'transcription_failed','message':'STT request failed'})
+    def append_tool_result(self,entry):
+        # Keep tool results adjacent to their assistant call even if a new user turn arrived.
+        for index,h in enumerate(self.history):
+            if any(c['id']==entry['tool_call_id'] for c in h.get('tool_calls',[])):
+                index+=1
+                while index<len(self.history) and self.history[index]['role']=='tool': index+=1
+                self.history.insert(index,entry); return
+        self.history.append(entry)
     async def respond(self,cfg=None):
+        # Legacy path is intentionally unchanged for profiles without MCP.
+        cfg=cfg or self.config
+        if not (self.p.get('mcp_servers') or self.p.get('builtin_tools')) or cfg.get('tool_choice')=='none':
+            return await self._respond_legacy(cfg)
+        return await self._respond_tools(cfg)
+
+    async def _respond_legacy(self,cfg=None):
         cfg=copy.deepcopy(cfg or self.config)
         rid=uid('resp'); iid=uid('item'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; text=''; status='completed'
         part={'type':kind,**({'transcript':''} if mode=='audio' else {'text':''})}; item={'id':iid,'type':'message','role':'assistant','status':'in_progress','content':[part]}
@@ -452,6 +491,194 @@ class Session:
                 await self.event('response.done',response=resp)
             self.finishing=False
 
+    async def _respond_tools(self,cfg=None):
+        cfg=copy.deepcopy(cfg or self.config)
+        rid=uid('resp'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; status='completed'
+        resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode]}
+        output=[]; finished=set(); announced=set(); mapping={}; total_calls=0; failed_calls=set(); tool_seconds=0.0
+        calls={}; message_started=False; common={}; spoken=''; text=''; part={}; item=None; audio_done=False; transcript_done=False; text_done=False
+        async def start_message():
+            nonlocal message_started,common
+            if message_started:return
+            message_started=True; common={'response_id':rid,'item_id':iid,'output_index':len(output),'content_index':0}; output.append(item)
+            await self.event('response.output_item.added',response_id=rid,output_index=common['output_index'],item={**item,'content':[]})
+            announced.add(iid)
+            await self.event('response.content_part.added',**common,part=copy.deepcopy(part))
+        async def finish_message(final_status):
+            nonlocal audio_done,transcript_done,text_done
+            if not message_started or iid in finished:return
+            if mode=='audio':
+                part['transcript']=spoken
+                if not audio_done: await self.event('response.output_audio.done',**common); audio_done=True
+                if not transcript_done: await self.event('response.output_audio_transcript.done',**common,transcript=spoken); transcript_done=True
+            else:
+                part['text']=text
+                if not text_done: await self.event('response.output_text.done',**common,text=text); text_done=True
+            item['status']=final_status
+            await self.event('response.content_part.done',**common,part=part)
+            await self.event('response.output_item.done',response_id=rid,output_index=common['output_index'],item=item)
+            finished.add(iid)
+        try:
+            await self.event('response.created',response=copy.deepcopy(resp))
+            url,mid,h=self.upstream(self.p['llm'],'POST /v1/chat/completions')
+            tools,choice=self.validate_tools(cfg)
+            if choice!='none' and (self.p.get('mcp_servers') or self.p.get('builtin_tools')):
+                mapping=await realtime_tools.discover(self,cfg,tools)
+            if not tools and choice not in ('auto','none'): raise ValueError('No tools registered')
+            for round_no in range(9):
+                iid=uid('item'); text=''; spoken=''; calls={}; message_started=False; common={}; audio_done=False; transcript_done=False; text_done=False
+                part={'type':kind,**({'transcript':''} if mode=='audio' else {'text':''})}; item={'id':iid,'type':'message','role':'assistant','status':'in_progress','content':[part]}
+                messages=chat_messages(self.history)
+                if cfg.get('instructions'):messages.insert(0,{'role':'system','content':cfg['instructions']})
+                body=llm_body(self.p,mid,messages)
+                if tools:body.update(tools=tools,tool_choice=choice if round_no==0 else 'auto')
+                if isinstance(cfg.get('max_output_tokens'),int): body['max_tokens']=cfg['max_output_tokens']
+                queue=asyncio.Queue(maxsize=8)
+                async def generate():
+                    nonlocal text
+                    buf=''; stream_complete=False
+                    async with self.app.state.client.stream('POST',url+'/chat/completions',headers=h,json=body,timeout=120) as r:
+                        await check_upstream(r, 'LLM')
+                        async for line in r.aiter_lines():
+                            if not line.startswith('data:'):continue
+                            value=line[5:].strip()
+                            if value=='[DONE]':
+                                stream_complete=True; break
+                            choices=json.loads(value).get('choices',[])
+                            if not choices:continue
+                            if choices[0].get('finish_reason')=='tool_calls': stream_complete=True
+                            d=choices[0].get('delta',{}); delta=d.get('content') or ''
+                            if delta:
+                                await start_message(); text+=delta
+                                if mode=='text': await self.event('response.output_text.delta',**common,delta=delta)
+                                else:
+                                    buf+=delta
+                                    sentences, buf = split_speech_sentences(buf)
+                                    for sentence in sentences:
+                                        await queue.put(sentence)
+                            for tc in d.get('tool_calls') or []:
+                                idx=tc.get('index',0); fn=tc.get('function') or {}
+                                if idx not in calls:
+                                    if mapping and len(calls)>=16: raise ValueError('Too many tool calls')
+                                    obj={'id':uid('item'),'type':'function_call','status':'in_progress','call_id':tc.get('id') or uid('call'),'name':'','arguments':''}
+                                    calls[idx]=(len(output),obj,False); output.append(obj)
+                                oi,obj,started=calls[idx]; obj['name']+=fn.get('name') or ''
+                                arg=fn.get('arguments') or ''
+                                if arg and not started and not mapping:
+                                    await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj)); calls[idx]=(oi,obj,True)
+                                obj['arguments']+=arg
+                                if mapping and len(obj['arguments'].encode())>65536: raise ValueError('Tool arguments too large')
+                                if arg and not mapping:await self.event('response.function_call_arguments.delta',response_id=rid,item_id=obj['id'],output_index=oi,call_id=obj['call_id'],delta=arg)
+                    if mapping and calls and not stream_complete: raise ValueError('Incomplete tool call stream')
+                    if buf:await queue.put(buf)
+                    await queue.put(None)
+                async def synth():
+                    nonlocal spoken
+                    while True:
+                        sentence=await queue.get()
+                        if sentence is None:return
+                        if not sentence.strip():continue
+                        u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':sentence,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
+                        r=await self.app.state.client.post(u+'/audio/speech',headers=k,json=body,timeout=120); await check_upstream(r, 'TTS'); raw=pcm24(r.content,self.p['tts_rate']); self.voice_locked=True
+                        await self.event('response.output_audio_transcript.delta',**common,delta=sentence); spoken+=sentence
+                        for i in range(0,len(raw),4800):await self.event('response.output_audio.delta',**common,delta=base64.b64encode(raw[i:i+4800]).decode())
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(generate()); group.create_task(synth())
+                if not calls:
+                    if message_started:self.history.append({'id':iid,'role':'assistant','content':text})
+                    break
+                # Store the upstream alias and call ID separately from the public MCP item.
+                records=[]; call_ids=set()
+                for oi,obj,started in calls.values():
+                    if not obj['name']:raise ValueError('Missing tool name')
+                    alias=obj['name']; call_id=obj['call_id']
+                    if mapping:
+                        if alias not in {t['function']['name'] for t in tools}:raise ValueError('Unregistered tool')
+                        if call_id in call_ids or any(c['id']==call_id for h in self.history for c in h.get('tool_calls',[])):
+                            call_id=uid('call'); obj['call_id']=call_id
+                        call_ids.add(call_id)
+                    records.append((oi,obj,started,alias,call_id))
+                has_mcp=any(alias in mapping for _,_,_,alias,_ in records)
+                if has_mcp:
+                    total_calls+=len(records)
+                    if round_no>=8 or total_calls>16:raise ValueError('MCP tool execution limit exceeded')
+                history_id=next(iter(calls.values()))[1]['id']
+                self.history.append({'id':history_id,'role':'assistant','content':text or None,'tool_calls':[{'id':call_id,'type':'function','function':{'name':alias,'arguments':obj['arguments']}} for _,obj,_,alias,call_id in records]})
+                self.mcp_call_ids.update(call_id for _,_,_,alias,call_id in records if alias in mapping)
+                self.pending_client_calls.update(call_id for _,_,_,alias,call_id in records if alias not in mapping)
+                # Close spoken output before executing a potentially slow external tool.
+                if has_mcp: await finish_message('completed')
+                for oi,obj,started,alias,call_id in records:
+                    ev={'item_id':obj['id'],'output_index':oi}
+                    if alias in mapping:
+                        server,name,_=mapping[alias]
+                        obj.update(type='mcp_call',server_label=server['id'],name=name); obj.pop('call_id',None)
+                        await self.event('response.output_item.added',response_id=rid,output_index=oi,item={**obj,'arguments':''}); announced.add(obj['id'])
+                        await self.event('response.mcp_call_arguments.delta',response_id=rid,**ev,delta=obj['arguments'])
+                        await self.event('response.mcp_call_arguments.done',response_id=rid,**ev,arguments=obj['arguments'])
+                        await self.event('response.mcp_call.in_progress',**ev)
+                        try:
+                            try: signature=(alias,json.dumps(json.loads(obj['arguments']),sort_keys=True,ensure_ascii=False))
+                            except ValueError: signature=(alias,obj['arguments'])
+                            if signature in failed_calls:
+                                result,failed=json.dumps({'isError':True,'error':'Identical failed MCP call was not retried'}),True
+                            else:
+                                started_at=time.monotonic()
+                                try:
+                                    if self.p.get('builtin_tools'):
+                                        async with asyncio.timeout(max(0,120-tool_seconds)):
+                                            result,failed=await realtime_tools.execute(self,mapping[alias],obj['arguments'])
+                                    else:
+                                        result,failed=await realtime_tools.execute(self,mapping[alias],obj['arguments'])
+                                except TimeoutError:
+                                    result,failed=json.dumps({'isError':True,'error':'Tool execution time budget exceeded; execution may have occurred'}),True
+                                finally: tool_seconds+=time.monotonic()-started_at
+                                if failed:failed_calls.add(signature)
+                        except asyncio.CancelledError:
+                            self.append_tool_result({'id':uid('item'),'role':'tool','tool_call_id':call_id,'content':json.dumps({'isError':True,'error':'Cancelled; execution may have occurred'})})
+                            raise
+                        self.append_tool_result({'id':uid('item'),'role':'tool','tool_call_id':call_id,'content':result})
+                        obj['output']=result; obj['status']='completed'
+                        if failed: obj['error']={'type':'mcp_protocol_error','message':'MCP tool failed'}
+                        await self.event('response.mcp_call.failed' if failed else 'response.mcp_call.completed',**ev)
+                        await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj); finished.add(obj['id'])
+                    else:
+                        if not started:
+                            await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj)); announced.add(obj['id'])
+                            if mapping and obj['arguments']:await self.event('response.function_call_arguments.delta',response_id=rid,**ev,call_id=call_id,delta=obj['arguments'])
+                        else: announced.add(obj['id'])
+                        await self.event('response.function_call_arguments.done',response_id=rid,**ev,call_id=call_id,name=alias,arguments=obj['arguments'])
+                # Client-side functions remain client-owned. Wait for a new response.create.
+                if not has_mcp or any(alias not in mapping for _,_,_,alias,_ in records):break
+        except asyncio.CancelledError: status='cancelled'; self.finishing=True; self.pending_client_calls.clear()
+        except Exception as exc:
+            status='failed'; self.finishing=True; self.pending_client_calls.clear(); self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); await self.error('Response generation failed (LLM, TTS or tools)' if (self.p.get('mcp_servers') or self.p.get('builtin_tools')) else 'Response generation failed (LLM or TTS)')
+        finally:
+            self.finishing=True
+            if not self.closed:
+                # Keep legacy output item ordering for the current round.
+                if message_started and iid not in finished:
+                    if mode=='audio':
+                        part['transcript']=spoken
+                        if not audio_done: await self.event('response.output_audio.done',**common)
+                        if not transcript_done: await self.event('response.output_audio_transcript.done',**common,transcript=spoken)
+                    else:
+                        part['text']=text
+                        if not text_done: await self.event('response.output_text.done',**common,text=text)
+                for oi,obj in enumerate(output):
+                    if obj['id'] in finished:continue
+                    if obj is not item and obj['id'] not in announced and not any(o is obj and started for _,o,started in calls.values()):
+                        # Do not expose a server-owned call as a client function on cancellation.
+                        if obj.get('name') in mapping:
+                            server,name,_=mapping[obj['name']]; obj.update(type='mcp_call',server_label=server['id'],name=name); obj.pop('call_id',None)
+                        await self.event('response.output_item.added',response_id=rid,output_index=oi,item=copy.deepcopy(obj))
+                    obj['status']='completed' if status=='completed' else 'incomplete'
+                    if obj is item:await self.event('response.content_part.done',**common,part=part)
+                    await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj)
+                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':'client_cancelled'} if status=='cancelled' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':'Response generation failed'}}))
+                await self.event('response.done',response=resp)
+            self.finishing=False
+
 def install_ws(app,store,upstream_key,admin_guard=None):
     async def run(ws,secret,name,already_accepted=False,admin_check=None):
         key={"id":0,"capabilities":'["*"]',"models":'["*"]'} if admin_check and secret is None else (store.key_for(secret) if secret else None)
@@ -463,6 +690,10 @@ def install_ws(app,store,upstream_key,admin_guard=None):
             await ws.close(code=1008); return
         if not already_accepted: await ws.accept()
         s=Session(app,store,upstream_key,p,ws.send_json); start=time.monotonic()
+        def mcp_authorize():
+            current=key if admin_check and secret is None else store.key_for(secret)
+            return bool(current and store.allowed(current,CAP,name) and (not admin_check or admin_check()))
+        s.mcp_authorize=mcp_authorize
         try:
             await s.begin()
             while True:

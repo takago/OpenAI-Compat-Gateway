@@ -49,6 +49,7 @@ class Store:
         with self.db() as db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS audio_profiles (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
+            CREATE TABLE IF NOT EXISTS mcp_servers (id TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS backends (
                 id TEXT PRIMARY KEY, url TEXT NOT NULL, capabilities TEXT NOT NULL,

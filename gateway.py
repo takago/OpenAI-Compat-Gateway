@@ -27,6 +27,8 @@ from starlette.background import BackgroundTask
 from management import CAPABILITIES, Store, password_check, validate_url, hash_key
 from endpoints import ROUTES, ENDPOINTS, normalize
 from realtime import profiles, validate_profile, voice_body, install_ws, CAP
+import mcp_client
+import builtin_tools
 
 LOG = logging.getLogger("compat_gateway")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -582,7 +584,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
     async def admin_state(request:Request):
         admin_guard(request)
         token=request.cookies.get("ocg_session","")
-        return {"csrf":session_csrf(session_secret,token),"endpoints":sorted(ENDPOINTS),"backends":[{k:v for k,v in b.items() if k not in {"api_key", "dedicated_key_hash"}} for b in store.backends()],"models":store.models(),"keys":store.keys(),"metrics":store.metrics(),"voices":profiles(store,"voice"),"realtime":profiles(store,"realtime")}
+        return {"csrf":session_csrf(session_secret,token),"endpoints":sorted(ENDPOINTS),"backends":[{k:v for k,v in b.items() if k not in {"api_key", "dedicated_key_hash"}} for b in store.backends()],"models":store.models(),"keys":store.keys(),"metrics":store.metrics(),"voices":profiles(store,"voice"),"realtime":profiles(store,"realtime"),"mcp_servers":mcp_client.servers(store),"builtin_tools":builtin_tools.catalog(store)}
 
     @app.post("/admin/api/logout")
     async def logout(request:Request):
@@ -887,6 +889,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
                 # Restore atomically via SQLite backup API; original DB is preserved on validation errors.
                 with store.db() as destination:
                     source.backup(destination)
+                    destination.execute("CREATE TABLE IF NOT EXISTS mcp_servers (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
             cached.clear()
         except (sqlite3.DatabaseError,ValueError) as exc:
             raise HTTPException(400,str(exc))
@@ -894,6 +897,56 @@ def create_app(config_path: str | None = None) -> FastAPI:
             os.unlink(path)
         # Existing sessions may be invalid after restore; a service restart is recommended.
         return {"ok":True,"message":"Restored. Restart the gateway service before further use."}
+
+    @app.post("/admin/api/builtin-tools/{name}")
+    async def save_builtin_tool(name: str, request: Request):
+        admin_guard(request,True)
+        try: config=builtin_tools.validate_settings(name,await request.json())
+        except (ValueError,TypeError,KeyError): raise HTTPException(400,"Invalid built-in tool settings")
+        with store.db() as db:
+            db.execute("INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",('builtin_tool:'+name,json.dumps(config)))
+        return {"ok":True}
+
+    @app.post("/admin/api/builtin-tools/{name}/test")
+    async def test_builtin_tool(name: str, request: Request):
+        admin_guard(request,True)
+        if name not in builtin_tools.TOOLS: raise HTTPException(404,"Unknown built-in tool")
+        if not builtin_tools.available(name): raise HTTPException(503,"Install requirements-tools.txt")
+        try:
+            output,_=await builtin_tools.execute(name,await request.json(),builtin_tools.settings(store,name))
+            return json.loads(output)
+        except Exception: raise HTTPException(400,"Tool test failed; check arguments, configuration and connectivity")
+
+    @app.post("/admin/api/mcp-servers")
+    async def save_mcp_server(request: Request):
+        admin_guard(request,True)
+        try: server=mcp_client.validate_server(await request.json())
+        except (ValueError,TypeError): raise HTTPException(400,"Invalid MCP server settings")
+        with store.db() as db:
+            db.execute("INSERT INTO mcp_servers VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",(server['id'],json.dumps(server)))
+        return {"ok":True}
+
+    @app.delete("/admin/api/mcp-servers/{name}")
+    async def delete_mcp_server(name: str, request: Request):
+        admin_guard(request,True)
+        with store.db() as db:
+            # Remove references atomically so re-registering an ID cannot reactivate an old binding.
+            for row in db.execute("SELECT id,data FROM audio_profiles WHERE kind='realtime'").fetchall():
+                p=json.loads(row['data'])
+                if name in p.get('mcp_servers',[]):
+                    p['mcp_servers']=[x for x in p['mcp_servers'] if x!=name]
+                    db.execute("UPDATE audio_profiles SET data=? WHERE kind='realtime' AND id=?",(json.dumps(p),row['id']))
+            db.execute("DELETE FROM mcp_servers WHERE id=?",(name,))
+        return {"ok":True}
+
+    @app.post("/admin/api/mcp-servers/{name}/tools")
+    async def inspect_mcp_tools(name: str, request: Request):
+        admin_guard(request,True)
+        server=next((s for s in mcp_client.servers(store) if s['id']==name),None)
+        if not server: raise HTTPException(404,"Unknown MCP server")
+        try: return {"tools":await mcp_client.list_tools(server)}
+        except ImportError: raise HTTPException(503,"Install requirements-mcp.txt to enable MCP")
+        except Exception: raise HTTPException(502,"MCP discovery failed; check URL, credentials and protocol")
 
     @app.post("/admin/api/audio-profiles/{kind}")
     async def save_audio_profile(kind: str, request: Request):

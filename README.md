@@ -13,7 +13,7 @@ Developed by TAKAGO LAB, Kanazawa Institute of Technology. Not an official OpenA
 
 - Integration of OpenAI-compatible backends, public model IDs, and API key access control.
 - **Voice profiles (Voices):** map public voice IDs to upstream voice IDs and configure extra synthesis parameters, shared by standard TTS and Realtime.
-- **Realtime API (WebSocket):** virtual models combining VAD, STT, LLM and TTS for voice conversations, text conversations and transcription, with basic function calling.
+- **Realtime API (WebSocket):** virtual models combining VAD, STT, LLM and TTS for voice conversations, text conversations and transcription, with basic function calling and administrator-registered MCP tool execution (initial implementation).
 - Browser-based test conversations with built-in browser AEC, and bilingual administration.
 
 See the [Realtime and Voices guide](REALTIME.md) for setup, official Python SDK and Open WebUI examples, and limitations. WebRTC is not supported.
@@ -191,3 +191,9 @@ MIT License. Copyright (c) 2026 TAKAGO LAB.
 ## Administration interface language
 
 The admin interface supports **English and Japanese**. On first visit, it follows your browser's preferred language. Use the **JA / EN** control at the top right to switch at any time. Your choice is saved in the browser, and it does not change API behavior or stored configuration.
+
+## Built-in Realtime tools
+
+Install optional dependencies with `sudo ./install.sh --mcp --tools`. Basic time, calendar, calculator and SearXNG search do not require the MCP SDK. Configure and enable each tool under **Tools / Built-in Tools**, then select it in a Realtime profile. All built-ins default to disabled and existing profiles opt in explicitly.
+
+Tools: `get_current_time` (IANA timezone), `get_calendar` (year/month), `calculate` (bounded arithmetic AST), `web_search` (SearXNG base URL, JSON API), `web_fetch` (Trafilatura HTML extraction or plain text). Configure SearXNG using its base URL, not `/search`. Queries are sent to search engines. Public web fetch pins a validated public IP, checks redirects, uses standard HTTP(S) ports, and limits downloads to 5 MiB and output to 12,000 characters. Compressed responses, PDFs and browser rendering are not supported. The admin Test action uses saved settings even for disabled tools. `--tools` installs Trafilatura.

@@ -82,8 +82,66 @@ Realtimeモデルの編集画面で `auto`，`none`，`low`，`medium`，`high` 
 
 ## Function Calling
 
-`session.update` または `response.create` の `tools` と `tool_choice` を Chat Completions に変換します．関数引数の delta/done と function_call 出力項目を配信し，`conversation.item.create` の `function_call_output` を受け付けます．関数はクライアント側で実行し，結果送信後に `response.create` を送ります．LLM側のツール呼び出し対応が必要です．Open WebUIからの音声通話は利用者環境で確認済みです．個別ツールの実行や全イベントの互換性までは確認していません．WebRTC，MCP，任意のresponse.input，正確な再生位置による履歴切り詰めは対象外です．
+`session.update` または `response.create` の `tools` と `tool_choice` を Chat Completions に変換します．関数引数の delta/done と function_call 出力項目を配信し，`conversation.item.create` の `function_call_output` を受け付けます．関数はクライアント側で実行し，結果送信後に `response.create` を送ります．LLM側のツール呼び出し対応が必要です．Open WebUIからの音声通話は利用者環境で確認済みです．個別ツールの実行や全イベントの互換性までは確認していません．WebRTC，任意のresponse.input，正確な再生位置による履歴切り詰めは対象外です．
 
+
+## MCPサーバ連携（初期実装）
+
+RealtimeプロファイルにMCPサーバを割り当てると，会話用LLMが外部ツールを選択し，Gatewayが実行して結果をLLMに渡します．通常の `function` ツールは従来どおりクライアント側で実行します．MCP未割当のプロファイル，通常のHTTP APIは従来の経路を利用します．
+
+### 導入
+
+通常のインストール時にMCP依存パッケージも追加する場合は次のようにします．既存のSQLiteデータベースは上書きしません．
+
+```bash
+sudo ./install.sh --mcp
+```
+
+既に本版のファイルをインストール済みの場合は，依存パッケージだけを追加できます．
+
+```bash
+sudo /opt/openai-compat-gateway/.venv/bin/python -m pip install -r /opt/openai-compat-gateway/requirements-mcp.txt
+sudo systemctl restart openai-compat-gateway
+```
+
+### 管理画面での設定
+
+1. MCP Serversタブで「＋ 追加」を選び，一意なIDとStreamable HTTPのMCPエンドポイントのURLを登録します（例：`http://192.168.1.20:8080/mcp`）．初期状態では無効かつ許可ツールなしです．
+2. 認証が必要な場合は，Bearerトークンを格納した環境変数の名前を登録します．変数はGatewayサービスの実行環境に設定してください．キーの値は管理画面やSQLiteには保存されません．必要に応じてsystemdの `EnvironmentFile` を利用し，ファイルの権限を制限してください．
+3. 登録後にToolsを選ぶと，MCPの `tools/list` でツール定義を取得します．実行を許可するツールにチェックを付けて保存します．信頼できるサーバについては，編集画面で全ツールの自動実行を許可することもできます．
+4. MCPサーバを有効にし，Realtimeタブで対象プロファイルを編集して利用するMCPサーバを選択します．MCPの割り当てがないプロファイルには影響しません．
+5. テスト対話で外部ツールを必要とする指示を入力します．ログにMCPのツール名，引数，結果が表示されます．認証情報や機密データが含まれるツールを試す際にはログの取り扱いに注意してください．
+
+FusionVRMなどの接続先の実際のMCP URLを使用してください．GatewayにはFusionVRM固有のツール名や処理はありません．LLMはFunction Calling対応モデルを指定し，vLLM等では適切なtool parserを有効にしてください．
+
+### Realtime APIからの明示指定
+
+プロファイルに設定されたMCPサーバは，クライアントの変更なしで利用されます．`session.update` / `response.create` の `tools` にMCP定義を指定すれば，利用サーバを登録済みのものに限定できます．例えば：
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "tools": [
+      {"type": "mcp", "server_label": "fusionvrm", "require_approval": "never"}
+    ],
+    "tool_choice": "auto"
+  }
+}
+```
+
+`server_label` は登録IDです．`server_url` を指定する場合は登録URLと完全に一致させる必要があります．`allowed_tools`（名前の配列）は管理者の許可範囲をさらに狭めるために指定できます．クライアントによる接続先や認証情報の上書きは拒否します．MCP指定を含まない場合はプロファイルの有効なサーバを使用します．`tool_choice: "none"` で当該応答のツールを無効にできます．
+
+GatewayはMCPのツール名をサーバID付きのFunction Calling用名に変換し，`mcp_call` 項目および `response.mcp_call_arguments.*`，`response.mcp_call.*`，`mcp_list_tools.*` の基本イベントを返します．MCPのみの呼び出しでは同じRealtime応答内で再推論し，音声を継続します．クライアント実行型のfunctionも含む場合は，その `function_call_output` をすべて送信した後にクライアントから `response.create` を送ってください．
+
+### 制限と安全性
+
+- 対応通信方式はStreamable HTTPのみです．MCP SDK v1を使用します．SSE専用の旧方式，stdio，OAuth，承認要求・承認応答イベントは未対応です．実行許可は管理者による事前承認です．
+- 1応答につき最大8回のMCP実行ラウンド，最大16呼び出し（MCPを含むラウンドの合計），逐次実行です．結果は最大64 KiBで，画像・音声などのバイナリはLLMに渡しません．同一応答中の同一失敗呼び出しは再実行しません．
+- MCPツール一覧は各応答で取得します．初期版では一覧取得・各ツール実行ごとにSDKセッションを作成するため，MCPセッション固有の状態を複数操作間で維持するサーバは未対応です．サーバアプリケーション側で保持する状態とは別です．
+- キャンセル時は待機・通信を中止しますが，外部システムですでに実行された副作用を取り消すことはできません．
+- MCPツールの実行直前にAPIキー，プロファイル，サーバ設定，ツール許可，JSON Schemaを確認します．接続先は管理者が登録する信頼できるサーバに限定し，ツールの説明や出力に含まれる外部命令を信頼しない運用を行ってください．
+- OpenAIのRealtime MCP仕様の一部に対応した初期実装で，全イベント・全SDK・Open WebUIのMCPイベント互換性を保証するものではありません．
 
 ## チャットテンプレート互換性とログ
 
@@ -199,3 +257,7 @@ Open WebUI等で通話が終了する場合は，systemdサービスのオーバ
 ### 発話開始判定と割り込み
 
 `speech_start_ms`（プロファイルおよび `session.audio.input.turn_detection` の独自拡張，32〜1000ms，既定160ms）で連続音声判定時間を指定できます．32ms単位で切り上げます．`prefix_padding_ms`（プロファイルでは `prefix_ms`）に判定時間を加えた音声を保持するため，既定では460ms（24kHz PCM16で22,080バイト）です．閾値未満のフレームで連続判定をリセットします．空のSTT結果は破棄し，有効な認識結果が確定した場合のみ自動割り込みを行います．割り込みOFFでは既存応答の生成完了を待って次の応答を開始し，テスト画面では音声を順次再生します．テスト画面のVAD設定は接続開始時に適用されます．`REALTIME_DEBUG=1` でサーバの判定ログを，テスト画面のデバッグチェックでブラウザコンソールの再生停止理由を確認できます．
+
+## 内蔵ツール
+
+Realtimeプロファイルの `builtin_tools` 配列で選択し，管理者による個別の有効設定も必要です．管理API `POST /admin/api/builtin-tools/{name}` は設定保存，`POST /admin/api/builtin-tools/{name}/test` は保存済み設定での単体試験（JSON引数）です．両者とも管理者認証とCSRFが必要です．内蔵ツールは `builtin__` 名前空間でLLMに提示され，外部イベントはGateway独自拡張として `server_label: builtin` の `mcp_call` を再利用します．クライアントが結果を送る必要はありません．内蔵と外部MCPは同一の8ラウンド・16呼び出し制限を共有し，内蔵ツールを選択したプロファイルではツール実行時間の合計を120秒に制限します（LLM，TTS，ツール一覧取得は別）．外部サイトのデータは信頼できない入力です．プロンプトインジェクションを完全に防ぐものではありません．

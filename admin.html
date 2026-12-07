@@ -104,6 +104,7 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 <button aria-controls="panel-models" aria-selected="false" data-tab="models" id="tab-models" role="tab" tabindex="-1" type="button">モデル</button>
 <button aria-controls="panel-voices" aria-selected="false" data-tab="voices" id="tab-voices" role="tab" tabindex="-1" type="button">Voices</button>
 <button aria-controls="panel-realtime" aria-selected="false" data-tab="realtime" id="tab-realtime" role="tab" tabindex="-1" type="button">Realtime</button>
+<button aria-controls="panel-mcp" aria-selected="false" data-tab="mcp" id="tab-mcp" role="tab" tabindex="-1" type="button">Tools</button>
 <button aria-controls="panel-keys" aria-selected="false" data-tab="keys" id="tab-keys" role="tab" tabindex="-1" type="button">APIキー</button>
 <button aria-controls="panel-api-test" aria-selected="false" data-tab="api-test" id="tab-api-test" role="tab" tabindex="-1" type="button">API Test</button>
 <button aria-controls="panel-usage" aria-selected="false" data-tab="usage" id="tab-usage" role="tab" tabindex="-1" type="button">利用状況</button>
@@ -113,6 +114,7 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 <section aria-labelledby="tab-models" class="tab-panel hidden" id="panel-models" role="tabpanel"><div id="discover-status"></div><details id="manual-model-details"><summary>モデル追加フォーム</summary><form id="manual-model-form"><label>バックエンドID<select id="manual-model-backend" required=""></select></label><label>元モデルID<input id="manual-model-upstream" placeholder="model-name" required=""/></label><label>公開モデル名（省略時は同じID）<input id="manual-model-public" placeholder="model-name"/></label><label>対応エンドポイント</label><div class="chips" id="manual-model-endpoints"></div><label><input id="manual-model-published" type="checkbox"/> 追加時に公開する</label><button class="primary">モデルを追加</button></form></details><div class="compact-toolbar model-toolbar"><input aria-label="モデル検索" id="model-search" placeholder="モデル検索" type="search"/><select aria-label="バックエンドで絞り込み" id="model-filter"><option value="">すべてのバックエンド</option></select><label class="inline-label"><input id="show-hidden" type="checkbox"/> 非表示も表示</label><span class="muted count" id="model-count"></span><button id="refresh" type="button">再取得</button><button id="manual-add-btn" type="button" class="primary">＋ 追加</button></div><div class="list-region" id="model-list"></div></section>
 <section aria-labelledby="tab-voices" class="tab-panel hidden" id="panel-voices" role="tabpanel"><div class="compact-toolbar"><button id="voice-add" class="primary">＋ 追加</button></div><div id="voice-list"></div><div id="voice-editor"></div></section>
 <section aria-labelledby="tab-realtime" class="tab-panel hidden" id="panel-realtime" role="tabpanel"><div class="compact-toolbar"><button id="rt-add" class="primary">＋ 追加</button><button type="button" id="rt-test" onclick="switchTab('api-test'); E('api-test-frame').src='/admin/api-test#Realtime';">テスト対話</button></div><div id="rt-list"></div><div id="rt-editor"></div></section>
+<section aria-labelledby="tab-mcp" class="tab-panel hidden" id="panel-mcp" role="tabpanel"><h3>Built-in Tools</h3><div id="builtin-list" class="list-region"></div><div id="builtin-editor"></div><h3>External MCP Servers</h3><div class="compact-toolbar"><button id="mcp-add" class="primary" type="button">＋ 追加</button></div><div id="mcp-list" class="list-region"></div><div id="mcp-editor"></div><div id="mcp-tools"></div></section>
 <section aria-labelledby="tab-keys" class="tab-panel hidden" id="panel-keys" role="tabpanel"><div class="compact-toolbar"><span class="muted count" id="key-count"></span><button id="key-add-btn" type="button" class="primary">＋ 追加</button></div><div class="key-box hidden" id="key-reveal"><strong id="key-reveal-title">発行したAPIキー</strong><code id="key-secret"></code><button class="primary" id="key-copy">キーをコピー</button><button id="key-hide">表示を閉じる</button><small>この画面を閉じると，キー全文は再表示できません．</small></div><div class="list-region" id="key-list"></div>
 <details id="key-details"><summary>APIキー発行フォーム</summary><form id="key-form"><label>キー名<input id="key-name" placeholder="students" required=""/></label><label>キー種別<select id="key-kind"><option value="openai">統合キー</option><option value="dedicated">パススルーキー</option></select></label><label class="hidden" id="key-backend-wrap">対象バックエンド<select id="key-backend"></select></label><p class="muted hidden" id="key-passthrough-note">選択したバックエンドの /v1/ 以下を透過中継します．独自APIの変更・削除操作も可能なため，信頼できる利用者に発行してください．</p><div id="key-standard-fields"><label>許可するAPIエンドポイント</label><div class="toolbar"><label><input id="key-all-caps" type="checkbox"/> すべての機能</label></div><div class="chips" id="key-capabilities"></div><label>利用できるモデル</label><div class="toolbar"><label><input checked="" id="key-all-models" type="checkbox"/> すべての公開モデル</label></div><div class="chips" id="key-model-options"></div></div><label>有効期限<select id="key-expiry"><option value="none">無期限</option><option value="7">7日</option><option value="30">30日</option><option value="90">90日</option><option value="custom">日時指定（JST）</option></select></label><label class="hidden" id="key-date-wrap">終了日時（JST）<input id="key-date" type="datetime-local"/></label><button class="primary">APIキーを発行</button></form></details></section>
 <section aria-labelledby="tab-api-test" class="tab-panel hidden" id="panel-api-test" role="tabpanel"><iframe id="api-test-frame" title="API Test" style="width:100%;height:78vh;border:0" referrerpolicy="no-referrer"></iframe></section>
@@ -148,6 +150,16 @@ const translations = {
   "パスワード": "Password",
   "ログイン": "Log in",
   "バックエンド": "Backends",
+  "認証キーの環境変数名": "Credential environment variable",
+  "タイムアウト（秒）": "Timeout (seconds)",
+  "MCPサーバを有効にする": "Enable MCP server",
+  "すべてのツールを自動実行可能にする": "Allow automatic execution of all tools",
+  "自動実行を許可するツール名（1行に1つ）": "Allowed tool names (one per line)",
+  "選択したツールのみ許可": "Allow selected tools only",
+  "許可ツール": "Allowed tools",
+  "許可されたツールはクライアントの追加承認なしで実行されます．信頼できるサーバのみ登録してください．": "Allowed tools run without additional client approval. Register trusted servers only.",
+  "ツール取得中…": "Retrieving tools…",
+  "ツールがありません．": "No tools available.",
   "モデル": "Models",
   "APIキー": "API Keys",
   "利用状況": "Usage",
@@ -348,7 +360,7 @@ apply();
 </script>
 <script>
 'use strict';let csrf='',state=null,visibleKey='',activeTab='backends';const E=id=>document.getElementById(id);
-const TAB_IDS=['backends','models','voices','realtime','keys','api-test','usage'];
+const TAB_IDS=['backends','models','voices','realtime','mcp','keys','api-test','usage'];
 function switchTab(tab,focus=false){
  if(!TAB_IDS.includes(tab))return;
  activeTab=tab;
@@ -440,17 +452,56 @@ function audioEditor(kind,p={}){
  const id=field('id','公開ID',p.id);id.required=true;id.readOnly=!!p.id;
  if(voice){field('tts','TTSモデル',p.tts,models('POST /v1/audio/speech'));field('upstream_voice','バックエンド音声ID',p.upstream_voice);const l=node('label','追加パラメータ（JSON）');const a=node('textarea');a.rows=5;a.value=JSON.stringify(p.extra||{},null,2);fields.extra=a;l.append(a);form.append(l);}
  else{field('stt','STTモデル',p.stt,models('POST /v1/audio/transcriptions'));field('llm','LLMモデル（ASRのみの場合は空欄）',p.llm,['',...models('POST /v1/chat/completions')]);field('reasoning_effort','Reasoning Effort（auto は未指定）',p.reasoning_effort||'auto',['auto','none','low','medium','high']);field('tts','TTSモデル',p.tts,['',...models('POST /v1/audio/speech')]);field('voice','既定音声ID',p.voice);field('threshold','VAD閾値',p.threshold??0.5);field('speech_start_ms','発話開始判定（ms）',p.speech_start_ms??160);field('silence_ms','発話終了判定（ms）',p.silence_ms??400);field('prefix_ms','発話前保持（ms）',p.prefix_ms??300);field('tts_rate','TTS PCMサンプルレート（Hz）',p.tts_rate??24000);}
+ let mcpChecks=null,builtinChecks=null;
+ if(!voice){const l=node('div','Built-in Tools');builtinChecks=node('div');builtinChecks.className='chips';makeChecks(builtinChecks,(state.builtin_tools||[]).map(t=>[t.name,t.name+(t.settings.enabled&&t.available?'':' (停止)')]),'rt-builtin-',p.builtin_tools||[]);l.append(builtinChecks);form.append(l);}
+ if(!voice){const l=node('div','MCP Servers');mcpChecks=node('div');mcpChecks.className='chips';makeChecks(mcpChecks,(state.mcp_servers||[]).map(s=>[s.id,s.id+(s.enabled?'':' (停止)')]),'rt-mcp-',p.mcp_servers||[]);l.append(mcpChecks);form.append(l);}
  const save=node('button','保存');save.className='primary';form.append(save,actionButton('閉じる',()=>root.replaceChildren()));
- form.onsubmit=async e=>{e.preventDefault();try{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value]));if(voice)data.extra=JSON.parse(data.extra);if(await act(()=>api('audio-profiles/'+kind,'POST',data)))root.replaceChildren();}catch(err){say(err.message)}};root.append(form);
+ form.onsubmit=async e=>{e.preventDefault();try{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value]));if(voice)data.extra=JSON.parse(data.extra);else {data.mcp_servers=checkedIn(mcpChecks);data.builtin_tools=checkedIn(builtinChecks);}if(await act(()=>api('audio-profiles/'+kind,'POST',data)))root.replaceChildren();}catch(err){say(err.message)}};root.append(form);
 }
 function renderAudio(){
  for(const [kind,rows,root] of [['voice',state.voices||[],'voice-list'],['realtime',state.realtime||[],'rt-list']]){
- const voice=kind==='voice';const body=makeTable(E(root),voice?['公開ID','TTSモデル','バックエンド音声ID','操作']:['公開ID','STT','LLM','Reasoning Effort','TTS','既定音声','操作']);
- for(const p of rows){const tr=node('tr');for(const k of voice?['id','tts','upstream_voice']:['id','stt','llm','reasoning_effort','tts','voice'])appendCell(tr,k==='reasoning_effort'?(p[k]||'auto'):(p[k]||'—'));appendActions(tr,[['編集',()=>audioEditor(kind,p)],['削除',()=>{if(confirm(p.id+' を削除しますか？'))act(()=>api('audio-profiles/'+kind+'/'+encodeURIComponent(p.id),'DELETE'))},'danger']]);body.append(tr);}}
+ const voice=kind==='voice';const body=makeTable(E(root),voice?['公開ID','TTSモデル','バックエンド音声ID','操作']:['公開ID','STT','LLM','Reasoning Effort','TTS','既定音声','Built-in Tools','MCP Servers','操作']);
+ for(const p of rows){const tr=node('tr');for(const k of voice?['id','tts','upstream_voice']:['id','stt','llm','reasoning_effort','tts','voice'])appendCell(tr,k==='reasoning_effort'?(p[k]||'auto'):(p[k]||'—'));if(!voice){appendCell(tr,(p.builtin_tools||[]).join(', ')||'—');appendCell(tr,(p.mcp_servers||[]).join(', ')||'—');}appendActions(tr,[['編集',()=>audioEditor(kind,p)],['削除',()=>{if(confirm(p.id+' を削除しますか？'))act(()=>api('audio-profiles/'+kind+'/'+encodeURIComponent(p.id),'DELETE'))},'danger']]);body.append(tr);}}
 }
 E('voice-add').onclick=()=>audioEditor('voice');E('rt-add').onclick=()=>audioEditor('realtime');
+function mcpEditor(p={}){
+ const root=E('mcp-editor');root.replaceChildren();E('mcp-tools').replaceChildren();
+ const form=node('form');form.className='panel editor-grid';
+ function field(label,value,type='text'){const l=node('label',label),i=node('input');i.type=type;i.value=value??'';l.append(i);form.append(l);return i;}
+ function toggle(label,value){const l=node('label'),i=node('input');i.type='checkbox';i.checked=!!value;l.className='inline-label';l.append(i,node('span',label));form.append(l);return i;}
+ const id=field('MCP Server ID',p.id);id.required=true;id.readOnly=!!p.id;id.pattern='[A-Za-z0-9_\\-]{1,48}';
+ const url=field('MCP URL',p.url,'url');url.required=true;url.placeholder='http://host:8080/mcp';
+ const env=field('認証キーの環境変数名',p.key_env);const timeout=field('タイムアウト（秒）',p.timeout??30,'number');timeout.min=1;timeout.max=300;timeout.required=true;
+ const enabled=toggle('MCPサーバを有効にする',p.enabled);const all=toggle('すべてのツールを自動実行可能にする',p.allow_all);
+ const l=node('label','自動実行を許可するツール名（1行に1つ）'),allowed=node('textarea');allowed.rows=5;allowed.value=(p.allowed_tools||[]).join('\n');l.append(allowed);form.append(l);
+ all.onchange=()=>{allowed.disabled=all.checked};all.onchange();
+ const hint=node('small','許可されたツールはクライアントの追加承認なしで実行されます．信頼できるサーバのみ登録してください．');form.append(hint);
+ const save=node('button','保存');save.className='primary';form.append(save,actionButton('閉じる',()=>root.replaceChildren()));
+ form.onsubmit=async e=>{e.preventDefault();if(all.checked&&!p.allow_all&&!confirm('すべてのツールの自動実行を許可しますか？'))return;const data={id:id.value.trim(),url:url.value.trim(),key_env:env.value.trim(),timeout:Number(timeout.value),enabled:enabled.checked,allow_all:all.checked,allowed_tools:allowed.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean)};if(await act(()=>api('mcp-servers','POST',data)))root.replaceChildren();};root.append(form);
+}
+async function inspectMcp(p){
+ const root=E('mcp-tools');root.replaceChildren(node('p','ツール取得中…'));E('mcp-editor').replaceChildren();
+ try{const result=await api('mcp-servers/'+encodeURIComponent(p.id)+'/tools','POST');root.replaceChildren();root.append(node('h3',p.id+' — Tools'));const form=node('form');form.className='panel';const selected=new Set(p.allowed_tools||[]);const checks=[];
+ for(const t of result.tools){const l=node('label'),i=node('input');i.type='checkbox';i.checked=p.allow_all||selected.has(t.name);l.className='inline-label';l.append(i,node('span',t.name));form.append(l);checks.push([i,t.name]);const d=node('details');d.append(node('summary',t.description||t.name));const pre=node('pre',JSON.stringify(t.input_schema,null,2));pre.style.whiteSpace='pre-wrap';d.append(pre);form.append(d);}
+ if(!checks.length)form.append(node('p','ツールがありません．'));
+ const save=node('button','選択したツールのみ許可');save.className='primary';form.append(save,actionButton('閉じる',()=>root.replaceChildren()));form.onsubmit=async e=>{e.preventDefault();const allowed_tools=checks.filter(([i])=>i.checked).map(([,name])=>name);if(await act(()=>api('mcp-servers','POST',{...p,allow_all:false,allowed_tools})))root.replaceChildren();};root.append(form);
+ }catch(e){root.replaceChildren(node('p','エラー: '+e.message));}
+}
+const builtinExamples={get_current_time:{},get_calendar:{year:new Date().getFullYear(),month:new Date().getMonth()+1},calculate:{expression:'sqrt(2)*3'},web_search:{query:'OpenAI'},web_fetch:{url:'https://example.com/'}};
+const builtinLabels={enabled:'有効',timezone:'Timezone',url:'SearXNG URL',language:'Language',max_results:'検索結果数',timeout:'タイムアウト（秒）',max_chars:'最大文字数'};
+function builtinEditor(t,test=false){
+ const root=E('builtin-editor');root.replaceChildren();const form=node('form');form.className='panel editor-grid';form.append(node('h3',t.name));
+ const fields={};let args=null;
+ if(test){const l=node('label','Arguments (JSON)');args=node('textarea');args.rows=5;args.value=JSON.stringify(builtinExamples[t.name]||{},null,2);l.append(args);form.append(l);const details=node('details');details.append(node('summary','JSON Schema'),node('pre',JSON.stringify(t.input_schema,null,2)));form.append(details);}
+ else for(const [key,value] of Object.entries(t.settings)){const l=node('label',builtinLabels[key]||key),i=node('input');i.type=typeof value==='boolean'?'checkbox':typeof value==='number'?'number':'text';if(i.type==='checkbox')i.checked=value;else i.value=value;if(key==='url')i.placeholder='http://searxng.local:8080';fields[key]=i;l.append(i);form.append(l);}
+ const submit=node('button',test?'実行':'保存');submit.className='primary';form.append(submit,actionButton('閉じる',()=>root.replaceChildren()));const result=node('pre');result.style.whiteSpace='pre-wrap';result.style.overflowWrap='anywhere';form.append(result);
+ form.onsubmit=async e=>{e.preventDefault();submit.disabled=true;try{if(test){result.textContent=JSON.stringify(await api('builtin-tools/'+encodeURIComponent(t.name)+'/test','POST',JSON.parse(args.value)),null,2);}else{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.type==='checkbox'?v.checked:v.type==='number'?Number(v.value):v.value]));if(await act(()=>api('builtin-tools/'+encodeURIComponent(t.name),'POST',data)))root.replaceChildren();}}catch(err){result.textContent=err.message;}finally{submit.disabled=false;}};root.append(form);
+}
+function renderBuiltin(){const body=makeTable(E('builtin-list'),['ツール','状態','操作']);for(const t of state.builtin_tools||[]){const tr=node('tr');appendCell(tr,t.name);const cell=appendCell(tr,'');cell.append(statusBadge(!t.available?'依存ライブラリ未導入':t.settings.enabled?'有効':'停止',t.available&&t.settings.enabled));appendActions(tr,[['設定',()=>builtinEditor(t)],['テスト',()=>builtinEditor(t,true)]]);body.append(tr);}}
+function renderMcp(){const body=makeTable(E('mcp-list'),['MCP Server ID','MCP URL','状態','許可ツール','操作']);for(const p of state.mcp_servers||[]){const tr=node('tr');appendCell(tr,p.id);appendCell(tr,p.url);const cell=appendCell(tr,'');cell.append(statusBadge(p.enabled?'有効':'停止',p.enabled));appendCell(tr,p.allow_all?'すべて':(p.allowed_tools||[]).join(', ')||'—');appendActions(tr,[['Tools',()=>inspectMcp(p)],['編集',()=>mcpEditor(p)],['削除',()=>{if(confirm(p.id+' を削除しますか？'))act(()=>api('mcp-servers/'+encodeURIComponent(p.id),'DELETE'))},'danger']]);body.append(tr);}}
+E('mcp-add').onclick=()=>mcpEditor();
 function render(){
- renderAudio();
+ renderAudio();renderMcp();renderBuiltin();
  E('backend-count').textContent=state.backends.length+' 件';
  E('key-count').textContent=state.keys.length+' 件';
  const previousBackend=E('key-backend').value;

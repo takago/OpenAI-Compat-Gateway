@@ -140,6 +140,18 @@ asyncio.run(main())
 
 Replace the URL and model ID. Conversation history is session-local and is not automatically restored after disconnecting. This example waits for each response; it is not an interruptible keyboard client.
 
+## MCP server integration (initial implementation)
+
+Install the optional MCP SDK and schema-validation dependencies with `sudo ./install.sh --mcp`, or, after deploying this version, install `/opt/openai-compat-gateway/requirements-mcp.txt` in the service virtual environment and restart the service.
+
+Register a trusted Streamable HTTP endpoint in **MCP Servers**, inspect its tools with **Tools**, explicitly allow selected tools (or opt in to all tools), enable the server, and assign it to a Realtime profile. A Bearer token can be provided via a named environment variable in the Gateway service environment. The token value is not stored in the database or exposed by the admin API. All tools are denied by default. Profiles without MCP assignments retain the legacy response path; standard HTTP APIs are unchanged.
+
+The conversation LLM must support Chat Completions function calling. The Gateway discovers tools, maps their names to unique upstream function names, executes allowed calls, inserts results into the conversation, and continues text/audio generation in the same response. Client-owned `function` calls are still emitted for client execution; when mixed with MCP calls, the client must submit all function outputs before sending `response.create`.
+
+An optional `tools` entry such as `{"type":"mcp","server_label":"fusionvrm","require_approval":"never"}` selects an administrator-registered server from the profile. `server_url`, if supplied, must match the registered URL. An `allowed_tools` array can further narrow the administrator's allowlist. Client-supplied credentials and arbitrary endpoints are rejected. Without explicit MCP entries, enabled profile servers are used automatically; `tool_choice: "none"` disables tools for the response.
+
+This initial subset uses MCP SDK v1 and Streamable HTTP only, with administrator preapproval (no interactive approval events, OAuth, legacy SSE transport or stdio). It emits basic `mcp_list_tools.*`, `response.mcp_call_arguments.*`, `response.mcp_call.*` events and `mcp_call` items. Calls are sequential, limited to eight MCP rounds and sixteen calls in MCP-containing rounds, with a configurable timeout (default 30 seconds) and 64 KiB result limit. Identical failed calls are not retried within the same response. Binary content is omitted from model-visible results. Discovery and each tool call use separate SDK sessions, so server session-local state is not preserved. Cancelling a request does not undo an external side effect. Only trusted MCP servers and tools should be enabled. Full official API/SDK/client interoperability is not yet established.
+
 ## Function calling and chat template compatibility
 
 The engine converts function `tools` and `tool_choice` from `session.update` or `response.create` to Chat Completions parameters. It emits function call items and argument delta/done events. Execute functions on the client, submit `function_call_output` using `conversation.item.create`, then send `response.create`. Upstream LLM tool support is required.
@@ -167,7 +179,7 @@ Upstream HTTP errors are logged by stage and status code. For diagnosis only, se
 
 ## Scope and limitations
 
-- WebSocket GA subset only; WebRTC, client secrets, SIP, semantic VAD, MCP and arbitrary `response.input` are not implemented.
+- WebSocket GA subset only; WebRTC, client secrets, SIP, semantic VAD and arbitrary `response.input` are not implemented.
 - STT runs after speech segments. LLM streaming overlaps sentence-level TTS, but the complete upstream audio response for each sentence is received before its chunks are sent. TTS is triggered by sentence-ending punctuation (`。．！？!?`), not commas, newlines, or a fixed character count. Any unfinished text is synthesized when LLM generation ends. True streaming PCM from the TTS backend is not implemented.
 - Cancellation stops gateway tasks; stopping upstream inference depends on the backend. `conversation.item.truncate` removes the entire item rather than reconstructing exactly the played portion.
 - Official SDK text conversation, browser test conversation and Open WebUI voice calls have been reported working in the user's deployment. Mock tests cover basic connection, STT, LLM, TTS, voice mapping, authorization and function calling. Two pre-existing tests for old Irodori/Kokoro custom endpoints via Integration Keys remain failing in the dev6 baseline. This documentation update does not rerun the tests.
@@ -182,3 +194,7 @@ Set `Environment="REALTIME_DEBUG=1"` in the systemd service override and restart
 ### Speech onset and interruption
 
 The gateway extension `speech_start_ms` (profile and `session.audio.input.turn_detection`, 32–1000 ms, default 160) requires consecutive voiced frames, rounded up to 32 ms. The pre-roll buffer holds `prefix_padding_ms` (profile: `prefix_ms`) plus the effective onset duration (460 ms by default). Empty transcripts are discarded. With interruption disabled, automatic responses wait for existing generation to complete; the test browser queues playback. Test-page VAD settings apply at connection time. Enable `REALTIME_DEBUG=1` for server diagnostics and the test-page debug checkbox for browser playback-stop reasons.
+
+## Built-in tools
+
+Select names in the Realtime profile `builtin_tools` array and enable them individually in admin settings. Admin endpoints `POST /admin/api/builtin-tools/{name}` (settings) and `POST /admin/api/builtin-tools/{name}/test` (JSON arguments, saved settings) require admin authentication and CSRF. Built-ins are exposed to the upstream model as `builtin__` functions; the Gateway reuses `mcp_call` events with `server_label: builtin` as a local extension, not an actual MCP connection. The client does not submit tool results. Built-ins and external MCP share the eight-round and sixteen-call limits. Profiles selecting built-ins have a 120-second cumulative tool execution budget, excluding discovery, LLM and TTS. External content is untrusted; prompt injection is not fully prevented.

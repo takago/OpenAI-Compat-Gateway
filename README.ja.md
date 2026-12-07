@@ -13,7 +13,7 @@
 
 - 複数のOpenAI互換バックエンドの統合，公開モデルIDの管理，APIキーによるアクセス制御．
 - **音声プロファイル（Voices）**：公開音声IDとバックエンド音声IDの対応付け，発声スタイル等の追加パラメータの管理．通常のTTSとRealtimeで共通利用できます．
-- **Realtime API（WebSocket版）**：VAD・STT・LLM・TTSを組み合わせた仮想モデルによる音声対話，テキスト対話，音声認識．Function Callingの基本機能にも対応します．
+- **Realtime API（WebSocket版）**：VAD・STT・LLM・TTSを組み合わせた仮想モデルによる音声対話，テキスト対話，音声認識．Function Callingの基本機能と，管理者が登録した外部MCPサーバの自動実行にも対応します（初期実装）．
 - ブラウザ内蔵AECを利用するテスト対話画面と，日本語・英語の管理画面．
 
 Realtimeのセットアップ，公式Python SDKおよびOpen WebUIからの利用方法，対応範囲は [Realtime・Voices利用ガイド](REALTIME.ja.md) を参照してください．WebRTCは未対応です．
@@ -191,3 +191,15 @@ MIT License．Copyright (c) 2026 TAKAGO LAB．
 ## 管理画面の表示言語
 
 管理画面は**日本語と英語**に対応しています．初回はブラウザの優先言語に合わせて表示し，右上の **JA / EN** でいつでも切り替えられます．選択した言語はブラウザに保存されます．APIの動作や登録情報は変更されません．
+
+## 内蔵ツール（Realtime）
+
+`sudo ./install.sh --mcp --tools` で外部MCPとWeb本文抽出の追加依存関係を導入できます．MCP SDKなしでも時刻・カレンダー・計算・SearXNG検索を利用できます．管理画面の Tools → Built-in Tools の設定で各ツールを有効にし，Realtimeプロファイルで使用するツールを選択してください．既存プロファイルでは未選択，全ツールは初期無効です．
+
+- `get_current_time`：既定 Asia/Tokyo，IANAタイムゾーン指定可．
+- `get_calendar`：year，month（必須）．
+- `calculate`：expression（Python形式，べき乗は **，三角関数はラジアン）．
+- `web_search`：SearXNGのベースURL（例 http://searxng.local:8080）を登録し，JSON検索を使用．query，language，categories（カンマ区切り），time_range，max_resultsを指定可能．検索語は外部検索エンジンに送られます．
+- `web_fetch`：urlを指定．TrafilaturaによるHTML本文抽出，またはプレーンテキスト取得．公開HTTP(S)の標準ポートのみ，内部IP・リダイレクト先の検査，DNS解決済みIPへの固定接続，最大5 MiB，最大12,000文字．圧縮レスポンス，PDF，JavaScript実行は非対応．
+
+各ツールの「テスト」で保存済み設定を用いた単体実行が可能です（管理者のみ，無効設定でも試験可能）．SearXNG設定を保存してからテストしてください．Web本文抽出には --tools が必要です．外部MCP登録は以前のまま使用できます．
