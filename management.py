@@ -121,6 +121,9 @@ class Store:
                         db.execute(f"UPDATE {table} SET {field}=? WHERE {ident}=?", (value,row[ident]))
             # Safe in-place schema update for existing SQLite databases.
             cols = {r[1] for r in db.execute("PRAGMA table_info(api_keys)")}
+            if "yomi" not in cols:
+                db.execute("ALTER TABLE api_keys ADD COLUMN yomi TEXT NOT NULL DEFAULT '{}'")
+            self.migrate_yomi(db)
             if "expires_at" not in cols:
                 db.execute("ALTER TABLE api_keys ADD COLUMN expires_at INTEGER")
             if "backend_id" not in cols:
@@ -140,6 +143,40 @@ class Store:
         os.chmod(path, 0o600)
         with self.db() as db:
             db.execute("INSERT OR IGNORE INTO settings(name,value) VALUES('session_secret',?)", (secrets.token_urlsafe(48),))
+
+    @staticmethod
+    def migrate_yomi(db):
+        import yomi_filter
+        db.execute("SAVEPOINT migrate_yomi")
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS yomi_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL)")
+            if "yomi_profile_id" not in {r[1] for r in db.execute("PRAGMA table_info(api_keys)")}:
+                db.execute("ALTER TABLE api_keys ADD COLUMN yomi_profile_id TEXT REFERENCES yomi_profiles(id) ON DELETE RESTRICT")
+                for row in db.execute("SELECT id,name,yomi FROM api_keys").fetchall():
+                    try:
+                        raw=json.loads(row['yomi'])
+                        if not raw: continue
+                        cfg=yomi_filter.validate(raw)
+                    except (ValueError,TypeError): continue
+                    ident='migrated-'+str(row['id'])
+                    db.execute("INSERT INTO yomi_profiles VALUES(?,?,?)",(ident,row['name']+'（移行）',json.dumps(yomi_filter.profile_config(cfg),ensure_ascii=False)))
+                    db.execute("UPDATE api_keys SET yomi_profile_id=?,yomi=? WHERE id=?",(ident if cfg['enabled'] else None,json.dumps(yomi_filter.binding_config(cfg)),row['id']))
+        except BaseException:
+            db.execute("ROLLBACK TO migrate_yomi")
+            raise
+        finally:
+            db.execute("RELEASE migrate_yomi")
+
+    def yomi_profiles(self):
+        with self.db() as db:
+            return [dict(id=r['id'],name=r['name'],**json.loads(r['data'])) for r in db.execute("SELECT * FROM yomi_profiles ORDER BY name,id")]
+
+    def resolve_yomi(self, key):
+        if not key or not key.get('yomi_profile_id'): return '{}'
+        with self.db() as db:
+            row=db.execute("SELECT data FROM yomi_profiles WHERE id=?",(key['yomi_profile_id'],)).fetchone()
+        if not row: return '{}'
+        return json.dumps({**json.loads(row['data']),**json.loads(key.get('yomi','{}')),'enabled':True},ensure_ascii=False)
 
     def db(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -175,10 +212,12 @@ class Store:
     def dedicated_backend_for(self, secret: str):
         digest = hash_key(secret)
         with self.db() as db:
-            row = db.execute("""SELECT b.*, k.id AS dedicated_key_id FROM api_keys k JOIN backends b ON b.id=k.backend_id
+            row = db.execute("""SELECT b.*, k.id AS dedicated_key_id, k.yomi AS yomi, k.yomi_profile_id AS yomi_profile_id FROM api_keys k JOIN backends b ON b.id=k.backend_id
                  WHERE k.hash=? AND k.enabled=1 AND (k.expires_at IS NULL OR k.expires_at>?)
                  AND b.enabled=1""", (digest,int(time.time()))).fetchone()
-            return dict(row) if row else None
+            result=dict(row) if row else None
+        if result: result["yomi"]=self.resolve_yomi(result)
+        return result
 
     def models(self):
         with self.db() as db:
@@ -192,7 +231,9 @@ class Store:
         digest = hash_key(secret)
         with self.db() as db:
             row = db.execute("SELECT * FROM api_keys WHERE hash=? AND backend_id IS NULL AND enabled=1 AND (expires_at IS NULL OR expires_at>?)", (digest, int(time.time()))).fetchone()
-            return dict(row) if row else None
+            result=dict(row) if row else None
+        if result: result["yomi"]=self.resolve_yomi(result)
+        return result
 
     def add_key(self, name: str, capabilities: list[str], models: list[str], expires_at: int | None = None, backend_id: str | None = None):
         token = "ocg_" + secrets.token_urlsafe(32)

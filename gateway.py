@@ -28,6 +28,7 @@ from management import CAPABILITIES, Store, password_check, validate_url, hash_k
 from endpoints import ROUTES, ENDPOINTS, normalize
 from realtime import profiles, validate_profile, voice_body, install_ws, CAP
 import mcp_client
+import yomi_filter
 import builtin_tools
 
 LOG = logging.getLogger("compat_gateway")
@@ -52,7 +53,7 @@ def _media_type(content_type: str) -> str:
     return content_type.split(";", 1)[0].strip().lower()
 
 
-def _multipart_model(content_type: str, body: bytes) -> tuple[str, int, int] | None:
+def _multipart_model(content_type: str, body: bytes, target: str = "model") -> tuple[str, int, int] | None:
     """Locate one well-formed model field without altering uploaded files.
 
     python-multipart validates MIME boundaries.  All offsets refer to the
@@ -100,7 +101,7 @@ def _multipart_model(content_type: str, body: bytes) -> tuple[str, int, int] | N
         nonlocal is_model
         disposition = Message()
         disposition['Content-Disposition'] = headers.get('content-disposition', '')
-        is_model = disposition.get_content_disposition() == 'form-data' and disposition.get_param('name', header='content-disposition') == 'model'
+        is_model = disposition.get_content_disposition() == 'form-data' and disposition.get_param('name', header='content-disposition') == target
         if is_model and 'filename' in headers.get('content-disposition', '').lower():
             raise HTTPException(400, "Model must be a text field")
         if is_model and found:
@@ -109,7 +110,7 @@ def _multipart_model(content_type: str, body: bytes) -> tuple[str, int, int] | N
     def on_part_data(data, start, end):
         if is_model:
             offsets.append((start, end))
-            if sum(b-a for a,b in offsets) > 4096:
+            if sum(b-a for a,b in offsets) > (4096 if target == "model" else 65536):
                 raise HTTPException(400, "Model field too large")
 
     def on_part_end():
@@ -439,6 +440,33 @@ def create_app(config_path: str | None = None) -> FastAPI:
             rewritten = voice_body(store,data,selected["public_id"])
             if rewritten is not data:
                 body=json.dumps(rewritten,ensure_ascii=False).encode()
+        cfg = yomi_filter.settings(dedicated if dedicated is not None else key)
+        if cfg['enabled'] and cfg['speech'] and request.headers.get('content-encoding','identity').lower() == 'identity' and method == 'POST' and ((dedicated is None and cap == 'audio_speech') or (dedicated is not None and '/v1/'+path == cfg['path'])):
+            field = cfg['field'] if dedicated is not None else 'input'
+            def resolve_yomi(name):
+                from realtime import model_for
+                m = model_for(store,name,'POST /v1/chat/completions')
+                b = next(b for b in store.backends() if b['id']==m['backend_id'])
+                secret = upstream_key(b)
+                return b['url'],m['upstream_id'],{'Authorization':'Bearer '+secret} if secret else {}
+            if _media_type(content_type) == 'application/json':
+                try:
+                    data = _parse_json_request(body)
+                    if isinstance(data,dict) and isinstance(data.get(field),str):
+                        original = data[field]
+                        changed = await yomi_filter.convert(original,cfg,app.state.client,resolve_yomi)
+                        if changed != original:
+                            data[field]=changed
+                            body=json.dumps(data,ensure_ascii=False).encode()
+                except (ValueError,UnicodeError): pass
+            elif _media_type(content_type) == 'multipart/form-data':
+                try: part = _multipart_model(content_type,body,field)
+                except HTTPException: part = None
+                if part:
+                    changed = await yomi_filter.convert(part[0],cfg,app.state.client,resolve_yomi)
+                    # Never allow generated content to introduce MIME delimiters.
+                    if changed != part[0] and '\r' not in changed and '\n' not in changed:
+                        body=body[:part[1]]+changed.encode('utf-8')+body[part[2]:]
         headers={k:v for k,v in request.headers.items() if k.lower() not in HOP | {"authorization","x-api-key","cookie","accept-encoding","x-csrf-token"}}
         if upstream_key(backend):
             headers["authorization"]="Bearer "+upstream_key(backend)
@@ -584,7 +612,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
     async def admin_state(request:Request):
         admin_guard(request)
         token=request.cookies.get("ocg_session","")
-        return {"csrf":session_csrf(session_secret,token),"endpoints":sorted(ENDPOINTS),"backends":[{k:v for k,v in b.items() if k not in {"api_key", "dedicated_key_hash"}} for b in store.backends()],"models":store.models(),"keys":store.keys(),"metrics":store.metrics(),"voices":profiles(store,"voice"),"realtime":profiles(store,"realtime"),"mcp_servers":mcp_client.servers(store),"builtin_tools":builtin_tools.catalog(store)}
+        return {"csrf":session_csrf(session_secret,token),"endpoints":sorted(ENDPOINTS),"backends":[{k:v for k,v in b.items() if k not in {"api_key", "dedicated_key_hash"}} for b in store.backends()],"models":store.models(),"keys":store.keys(),"metrics":store.metrics(),"voices":profiles(store,"voice"),"realtime":profiles(store,"realtime"),"mcp_servers":mcp_client.servers(store),"builtin_tools":builtin_tools.catalog(store),"yomi_profiles":store.yomi_profiles()}
 
     @app.post("/admin/api/logout")
     async def logout(request:Request):
@@ -830,6 +858,67 @@ def create_app(config_path: str | None = None) -> FastAPI:
                 raise HTTPException(404,"Unknown key")
         return {"key":token,"message":"Old key revoked. Copy the new key now."}
 
+    def yomi_profile_settings(ident):
+        profile=next((p for p in store.yomi_profiles() if p['id']==ident),None)
+        if profile is None: raise HTTPException(404,"Unknown yomi profile")
+        return yomi_filter.validate({**profile,'enabled':True})
+
+    @app.post("/admin/api/yomi/profiles")
+    @app.put("/admin/api/yomi/profiles/{ident}")
+    async def save_yomi_profile(request: Request, ident: str = None):
+        admin_guard(request,True)
+        try:
+            data=await request.json()
+            name=data.get('name','').strip()
+            if not name or len(name)>120: raise ValueError('Invalid profile name')
+            cfg=yomi_filter.validate({**data,'enabled':True})
+            description=data.get('description','')
+            if not isinstance(description,str) or len(description)>1000: raise ValueError('Invalid description')
+            profile_data={**yomi_filter.profile_config(cfg),'description':description}
+        except (ValueError,TypeError,AttributeError) as exc: raise HTTPException(400,str(exc)) from exc
+        if cfg['mode']!='rule':
+            from realtime import model_for
+            model_for(store,cfg['model'],'POST /v1/chat/completions')
+        with store.db() as db:
+            if ident is None:
+                ident=secrets.token_hex(12)
+                db.execute('INSERT INTO yomi_profiles VALUES(?,?,?)',(ident,name,json.dumps(profile_data,ensure_ascii=False)))
+            elif not db.execute('UPDATE yomi_profiles SET name=?,data=? WHERE id=?',(name,json.dumps(profile_data,ensure_ascii=False),ident)).rowcount:
+                raise HTTPException(404,'Unknown yomi profile')
+        return {'id':ident}
+
+    @app.delete("/admin/api/yomi/profiles/{ident}")
+    async def delete_yomi_profile(ident: str, request: Request):
+        admin_guard(request,True)
+        with store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM api_keys WHERE yomi_profile_id=?',(ident,)).fetchone():
+                raise HTTPException(409,'Yomi profile is assigned to an API key')
+            if not db.execute('DELETE FROM yomi_profiles WHERE id=?',(ident,)).rowcount:
+                raise HTTPException(404,'Unknown yomi profile')
+        return {'ok':True}
+
+    @app.post("/admin/api/yomi/test")
+    async def test_yomi(request: Request):
+        admin_guard(request, True)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict): raise ValueError('Expected object')
+            text = data.get('text')
+            if not isinstance(text, str) or not text.strip() or len(text)>12000:
+                raise ValueError('Enter 1 to 12000 characters of text')
+            cfg = yomi_profile_settings(data['profile_id']) if 'profile_id' in data else yomi_filter.validate(data.get('yomi'))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        def resolve(name):
+            from realtime import model_for
+            m = model_for(store,name,'POST /v1/chat/completions')
+            b = next(b for b in store.backends() if b['id']==m['backend_id'])
+            secret = upstream_key(b)
+            return b['url'],m['upstream_id'],{'Authorization':'Bearer '+secret} if secret else {}
+        result = await yomi_filter.convert_report(text,cfg,app.state.client,resolve)
+        return {**result,'input':text,'mode':cfg['mode'],'model':cfg['model'],'reasoning_effort':cfg['reasoning_effort'],'timeout':cfg['timeout']}
+
     @app.patch("/admin/api/keys/{key_id}")
     async def change_key(key_id:int,request:Request):
         admin_guard(request,True)
@@ -841,11 +930,31 @@ def create_app(config_path: str | None = None) -> FastAPI:
         if models is not None and (not isinstance(models,list) or not models or not all(isinstance(x,str) for x in models)):
             raise HTTPException(400,"Invalid model restrictions")
         with store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
             row=db.execute("SELECT * FROM api_keys WHERE id=?",(key_id,)).fetchone()
             if row is None:
                 raise HTTPException(404,"Unknown key")
             if row["backend_id"] is not None and (caps is not None or models is not None):
                 raise HTTPException(400,"Passthrough key permissions are fixed to the backend")
+            if 'yomi_profile_id' in data:
+                ident=data['yomi_profile_id']
+                if ident is not None and (not isinstance(ident,str) or not db.execute('SELECT 1 FROM yomi_profiles WHERE id=?',(ident,)).fetchone()):
+                    raise HTTPException(400,'Unknown yomi profile')
+                try: binding=yomi_filter.binding_config(yomi_filter.validate(data.get('yomi_binding',json.loads(row['yomi']))))
+                except (ValueError,TypeError) as exc: raise HTTPException(400,str(exc)) from exc
+                db.execute('UPDATE api_keys SET yomi_profile_id=?,yomi=? WHERE id=?',(ident,json.dumps(binding),key_id))
+            elif 'yomi' in data:
+                try:
+                    cfg = yomi_filter.validate(data['yomi'])
+                    if cfg['enabled'] and cfg['mode']!='rule':
+                        from realtime import model_for
+                        model_for(store,cfg['model'],'POST /v1/chat/completions')
+                except (ValueError,TypeError) as exc:
+                    raise HTTPException(400,str(exc)) from exc
+                # Compatibility for older management clients; never change a shared profile.
+                ident=secrets.token_hex(12) if cfg['enabled'] else None
+                if ident: db.execute('INSERT INTO yomi_profiles VALUES(?,?,?)',(ident,row['name']+'（旧API）',json.dumps(yomi_filter.profile_config(cfg),ensure_ascii=False)))
+                db.execute('UPDATE api_keys SET yomi_profile_id=?,yomi=? WHERE id=?',(ident,json.dumps(yomi_filter.binding_config(cfg)),key_id))
             expires_at = parse_expiration(data["expires_at"]) if "expires_at" in data else row["expires_at"]
             db.execute("UPDATE api_keys SET enabled=?,capabilities=?,models=?,expires_at=? WHERE id=?",(int(bool(data.get("enabled",row["enabled"]))),json.dumps(normalize(caps) if caps is not None else json.loads(row["capabilities"])),json.dumps(models if models is not None else json.loads(row["models"])),expires_at,key_id))
         return {"ok":True}
@@ -890,6 +999,9 @@ def create_app(config_path: str | None = None) -> FastAPI:
                 with store.db() as destination:
                     source.backup(destination)
                     destination.execute("CREATE TABLE IF NOT EXISTS mcp_servers (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+                    if "yomi" not in {r[1] for r in destination.execute("PRAGMA table_info(api_keys)")}:
+                        destination.execute("ALTER TABLE api_keys ADD COLUMN yomi TEXT NOT NULL DEFAULT '{}'")
+                    store.migrate_yomi(destination)
             cached.clear()
         except (sqlite3.DatabaseError,ValueError) as exc:
             raise HTTPException(400,str(exc))

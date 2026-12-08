@@ -17,7 +17,7 @@ def test_admin_language_switch_and_dictionary():
 
 
 def test_i18n_does_not_change_api_routes():
-    assert "'backends','models','voices','realtime','mcp','keys','api-test','usage'" in HTML
+    assert "'backends','models','voices','realtime','mcp','keys','yomi','api-test','usage'" in HTML
     assert "'POST /v1/audio/speech'" in HTML
     assert "function dedicatedEndpoints(kind)" not in HTML
 

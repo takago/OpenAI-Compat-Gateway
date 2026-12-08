@@ -1,3 +1,4 @@
+import yomi_filter
 """Local cascade Realtime engine. PCM16 mono 24 kHz; GA event subset."""
 import asyncio, base64, binascii, copy, io, json, logging, os, re, time, uuid, wave
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
@@ -514,18 +515,28 @@ class Session:
                 await call_stream.seal()
                 if buf:await queue.put(buf)
                 await queue.put(None)
+            converted_queue=asyncio.Queue(maxsize=2)
+            async def preprocess():
+                cfg_y=getattr(self,'yomi_config',{})
+                while True:
+                    original=await queue.get()
+                    if original is None:
+                        await converted_queue.put(None); return
+                    converted=await yomi_filter.convert(original,cfg_y,self.app.state.client,lambda name:self.upstream(name,'POST /v1/chat/completions')) if cfg_y.get('realtime') else original
+                    await converted_queue.put((original,converted))
             async def synth():
                 nonlocal spoken
                 while True:
-                    sentence=await queue.get()
+                    pair=await converted_queue.get()
+                    sentence,converted=pair if pair is not None else (None,None)
                     if sentence is None:return
                     if not sentence.strip():continue
-                    u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':sentence,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
+                    u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':converted,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
                     r=await self.app.state.client.post(u+'/audio/speech',headers=k,json=body,timeout=120); await check_upstream(r, 'TTS'); raw=pcm24(r.content,self.p['tts_rate']); self.voice_locked=True
                     await self.event('response.output_audio_transcript.delta',**common,delta=sentence); spoken+=sentence
                     for i in range(0,len(raw),4800):await self.event('response.output_audio.delta',**common,delta=base64.b64encode(raw[i:i+4800]).decode())
             async with asyncio.TaskGroup() as group:
-                group.create_task(generate()); group.create_task(synth())
+                group.create_task(generate()); group.create_task(preprocess()); group.create_task(synth())
             self.finishing=True
             if message_started:
                 if mode=='audio': await self.event('response.output_audio.done',**common); audio_done=True; await self.event('response.output_audio_transcript.done',**common,transcript=spoken); transcript_done=True; part['transcript']=spoken
@@ -627,17 +638,28 @@ class Session:
                     await call_stream.seal()
                     if buf:await queue.put(buf)
                     await queue.put(None)
+                converted_queue=asyncio.Queue(maxsize=2)
+                async def preprocess():
+                    cfg_y=getattr(self,'yomi_config',{})
+                    while True:
+                        original=await queue.get()
+                        if original is None:
+                            await converted_queue.put(None); return
+                        converted=await yomi_filter.convert(original,cfg_y,self.app.state.client,lambda name:self.upstream(name,'POST /v1/chat/completions')) if cfg_y.get('realtime') else original
+                        await converted_queue.put((original,converted))
                 async def synth():
                     nonlocal spoken
                     while True:
-                        sentence=await queue.get()
+                        pair=await converted_queue.get()
+                        sentence,converted=pair if pair is not None else (None,None)
                         if sentence is None:return
                         if not sentence.strip():continue
-                        u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':sentence,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
+                        u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':converted,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
                         r=await self.app.state.client.post(u+'/audio/speech',headers=k,json=body,timeout=120); await check_upstream(r, 'TTS'); raw=pcm24(r.content,self.p['tts_rate']); self.voice_locked=True
                         await self.event('response.output_audio_transcript.delta',**common,delta=sentence); spoken+=sentence
                         for i in range(0,len(raw),4800):await self.event('response.output_audio.delta',**common,delta=base64.b64encode(raw[i:i+4800]).decode())
                 async with asyncio.TaskGroup() as group:
+                    group.create_task(preprocess())
                     synthesis=group.create_task(synth())
                     await generate()
                     if not call_stream.calls:
@@ -728,6 +750,7 @@ def install_ws(app,store,upstream_key,admin_guard=None):
             await ws.close(code=1008); return
         if not already_accepted: await ws.accept()
         s=Session(app,store,upstream_key,p,ws.send_json); start=time.monotonic()
+        s.yomi_config=yomi_filter.settings(key)
         def mcp_authorize():
             current=key if admin_check and secret is None else store.key_for(secret)
             return bool(current and store.allowed(current,CAP,name) and (not admin_check or admin_check()))

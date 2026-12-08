@@ -94,6 +94,17 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 #key-reveal{margin:5px 0}.site-footer{margin-top:22px;padding:11px 0}
 @media(max-width:760px){body{padding:0 10px}.compact-toolbar{gap:6px}.compact-toolbar input[type=search]{flex:1;width:auto}.compact-toolbar .count{display:none}.compact-table{min-width:680px}.editor-grid,#backend-form,#manual-model-form,#key-form{grid-template-columns:1fr}}
 .header-actions{display:flex;align-items:center;gap:10px}.language-switch{display:inline-flex;border:1px solid #8886;border-radius:7px;overflow:hidden}.language-switch button{border:0;border-radius:0;background:transparent;padding:5px 10px;font-size:.8rem;font-weight:700}.language-switch button[aria-pressed="true"]{background:#245b91;color:#fff}.language-switch button:focus-visible{outline:2px solid #e2a94f;outline-offset:-2px}
+/* API key editing: compact, clearly separated settings groups. */
+.key-edit-section{border-top:1px solid var(--line);padding:10px 0 0;margin:10px 0 0;min-width:0}
+.key-edit-heading{font-size:.82rem;font-weight:650;margin:0 0 6px}
+.key-edit-line,.key-yomi-options{display:flex;align-items:center;flex-wrap:wrap;gap:8px 18px}
+.editor-card .key-edit-line label,.editor-card .key-yomi-options label{margin:0}
+.key-edit-line .inline-label,.key-yomi-options .inline-label{white-space:nowrap}
+.key-yomi-options input[type=text]{width:210px;max-width:100%}
+.key-edit-section .chips:not(.hidden){margin:5px 0 9px}
+.key-permission-group{display:flex;align-items:center;flex-wrap:wrap;gap:6px 16px;margin:5px 0}
+.editor-card .key-permission-group label{margin:0}
+.key-permission-group .item-label{min-width:12em}
 </style></head><body>
 <header><div><h1>OpenAI-Compat-Gateway</h1></div><div class="header-actions"><div class="language-switch" role="group" aria-label="Language"><button type="button" data-lang="ja" aria-pressed="true">JA</button><button type="button" data-lang="en" aria-pressed="false">EN</button></div><button id="logout" style="display:none">ログアウト</button></div></header><p aria-live="polite" id="message" role="status"></p>
 <section class="hidden" id="setup"><h2>初回セットアップ</h2><p>管理者パスワードを登録してください．初回登録前は誰でも登録可能です．</p><form id="setup-form"><label>パスワード（12文字以上）<input id="setup-password" minlength="12" required="" type="password"/></label><label>確認<input id="setup-confirm" minlength="12" required="" type="password"/></label><button class="primary">管理者を登録</button></form></section>
@@ -106,6 +117,7 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 <button aria-controls="panel-realtime" aria-selected="false" data-tab="realtime" id="tab-realtime" role="tab" tabindex="-1" type="button">Realtime</button>
 <button aria-controls="panel-mcp" aria-selected="false" data-tab="mcp" id="tab-mcp" role="tab" tabindex="-1" type="button">Tools</button>
 <button aria-controls="panel-keys" aria-selected="false" data-tab="keys" id="tab-keys" role="tab" tabindex="-1" type="button">APIキー</button>
+<button aria-controls="panel-yomi" aria-selected="false" data-tab="yomi" id="tab-yomi" role="tab" tabindex="-1" type="button">TTSヨミ</button>
 <button aria-controls="panel-api-test" aria-selected="false" data-tab="api-test" id="tab-api-test" role="tab" tabindex="-1" type="button">API Test</button>
 <button aria-controls="panel-usage" aria-selected="false" data-tab="usage" id="tab-usage" role="tab" tabindex="-1" type="button">利用状況</button>
 </nav>
@@ -117,6 +129,7 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 <section aria-labelledby="tab-mcp" class="tab-panel hidden" id="panel-mcp" role="tabpanel"><h3>Built-in Tools</h3><div id="builtin-list" class="list-region"></div><div id="builtin-editor"></div><h3>External MCP Servers</h3><div class="compact-toolbar"><button id="mcp-add" class="primary" type="button">＋ 追加</button></div><div id="mcp-list" class="list-region"></div><div id="mcp-editor"></div><div id="mcp-tools"></div></section>
 <section aria-labelledby="tab-keys" class="tab-panel hidden" id="panel-keys" role="tabpanel"><div class="compact-toolbar"><span class="muted count" id="key-count"></span><button id="key-add-btn" type="button" class="primary">＋ 追加</button></div><div class="key-box hidden" id="key-reveal"><strong id="key-reveal-title">発行したAPIキー</strong><code id="key-secret"></code><button class="primary" id="key-copy">キーをコピー</button><button id="key-hide">表示を閉じる</button><small>この画面を閉じると，キー全文は再表示できません．</small></div><div class="list-region" id="key-list"></div>
 <details id="key-details"><summary>APIキー発行フォーム</summary><form id="key-form"><label>キー名<input id="key-name" placeholder="students" required=""/></label><label>キー種別<select id="key-kind"><option value="openai">統合キー</option><option value="dedicated">パススルーキー</option></select></label><label class="hidden" id="key-backend-wrap">対象バックエンド<select id="key-backend"></select></label><p class="muted hidden" id="key-passthrough-note">選択したバックエンドの /v1/ 以下を透過中継します．独自APIの変更・削除操作も可能なため，信頼できる利用者に発行してください．</p><div id="key-standard-fields"><label>許可するAPIエンドポイント</label><div class="toolbar"><label><input id="key-all-caps" type="checkbox"/> すべての機能</label></div><div class="chips" id="key-capabilities"></div><label>利用できるモデル</label><div class="toolbar"><label><input checked="" id="key-all-models" type="checkbox"/> すべての公開モデル</label></div><div class="chips" id="key-model-options"></div></div><label>有効期限<select id="key-expiry"><option value="none">無期限</option><option value="7">7日</option><option value="30">30日</option><option value="90">90日</option><option value="custom">日時指定（JST）</option></select></label><label class="hidden" id="key-date-wrap">終了日時（JST）<input id="key-date" type="datetime-local"/></label><button class="primary">APIキーを発行</button></form></details></section>
+<section aria-labelledby="tab-yomi" class="tab-panel hidden" id="panel-yomi" role="tabpanel"><div class="toolbar"><button id="yomi-add" type="button" class="primary">＋ 追加</button></div><div id="yomi-editor"></div><div class="scroll" id="yomi-list"></div></section>
 <section aria-labelledby="tab-api-test" class="tab-panel hidden" id="panel-api-test" role="tabpanel"><iframe id="api-test-frame" title="API Test" style="width:100%;height:78vh;border:0" referrerpolicy="no-referrer"></iframe></section>
 <section aria-labelledby="tab-usage" class="tab-panel hidden" id="panel-usage" role="tabpanel"><div class="scroll" id="metrics"></div><details><summary>設定のバックアップ・復元</summary><p class="muted">バックアップにはAPIキーのハッシュやバックエンドの認証情報が含まれます．厳重に保管してください．復元前に既存データをバックアップし，復元後はサービスを再起動してください．</p><button id="backup-download" type="button">SQLiteバックアップを保存</button><label>バックアップファイル（.sqlite3）<input accept=".sqlite3,.db" id="backup-file" type="file"/></label><button class="danger" id="backup-restore" type="button">バックアップから復元</button></details></section></div>
 <footer class="site-footer"><p>OpenAI-Compat-Gateway · © 2026 TAKAGO LAB · Kanazawa Institute of Technology</p><p><a href="https://github.com/takago/OpenAI-Compat-Gateway" rel="noopener noreferrer" target="_blank">GitHub</a></p></footer>
@@ -125,6 +138,18 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 (function(){
 'use strict';
 const translations = {
+  "TTSヨミ": "TTS Yomi",
+  "アクセス権限": "Access permissions",
+  "有効期限・状態": "Expiration and status",
+  "適用対象": "Apply to",
+  "通常TTS": "Speech API",
+  "対象パス": "Target path",
+  "テキストフィールド": "Text field",
+  "ヨミフィルタ": "Yomi filter",
+  "ヨミLLM": "Yomi LLM",
+  "利用キー数": "Assigned keys",
+  "方式": "Mode",
+  "使用しない": "Do not use",
   "テスト対話": "Test conversation",
   "OpenAI-Compat-Gateway 管理": "OpenAI-Compat-Gateway Admin",
   "管理機能": "Administration",
@@ -360,7 +385,7 @@ apply();
 </script>
 <script>
 'use strict';let csrf='',state=null,visibleKey='',activeTab='backends';const E=id=>document.getElementById(id);
-const TAB_IDS=['backends','models','voices','realtime','mcp','keys','api-test','usage'];
+const TAB_IDS=['backends','models','voices','realtime','mcp','keys','yomi','api-test','usage'];
 function switchTab(tab,focus=false){
  if(!TAB_IDS.includes(tab))return;
  activeTab=tab;
@@ -369,7 +394,7 @@ function switchTab(tab,focus=false){
   button.setAttribute('aria-selected',String(selected));button.tabIndex=selected?0:-1;
   panel.classList.toggle('hidden',!selected);
  }
- if(tab==='api-test'&&!E('api-test-frame').getAttribute('src'))E('api-test-frame').src='/admin/api-test';
+ if(tab==='api-test'){const frame=E('api-test-frame');if(!frame.getAttribute('src'))frame.src='/admin/api-test';else frame.contentWindow?.postMessage('ocg-refresh-state',location.origin);}
  if(focus)E('tab-'+tab).focus();
 }
 for(const id of TAB_IDS){
@@ -501,7 +526,7 @@ function renderBuiltin(){const body=makeTable(E('builtin-list'),['ツール','�
 function renderMcp(){const body=makeTable(E('mcp-list'),['MCP Server ID','MCP URL','状態','許可ツール','操作']);for(const p of state.mcp_servers||[]){const tr=node('tr');appendCell(tr,p.id);appendCell(tr,p.url);const cell=appendCell(tr,'');cell.append(statusBadge(p.enabled?'有効':'停止',p.enabled));appendCell(tr,p.allow_all?'すべて':(p.allowed_tools||[]).join(', ')||'—');appendActions(tr,[['Tools',()=>inspectMcp(p)],['編集',()=>mcpEditor(p)],['削除',()=>{if(confirm(p.id+' を削除しますか？'))act(()=>api('mcp-servers/'+encodeURIComponent(p.id),'DELETE'))},'danger']]);body.append(tr);}}
 E('mcp-add').onclick=()=>mcpEditor();
 function render(){
- renderAudio();renderMcp();renderBuiltin();
+ renderAudio();renderMcp();renderBuiltin();renderYomi();
  E('backend-count').textContent=state.backends.length+' 件';
  E('key-count').textContent=state.keys.length+' 件';
  const previousBackend=E('key-backend').value;
@@ -569,25 +594,52 @@ function render(){
 }
 function checkedIn(parent){return [...parent.querySelectorAll('input[type=checkbox]:checked')].map(x=>x.value)}
 
+function yomiProfileEditor(cfg={},copy=false){
+ const d=node('div');d.className='editor-card';E('yomi-editor').replaceChildren(d);
+ const fields={};function add(name,label,values,def){const l=node('label',label), x=node(values?'select':'input');if(values){for(const [v,t] of values)x.append(new Option(t,v));}else x.type=typeof def==='number'?'number':'text';x.value=cfg[name]??def;l.append(x);d.append(l);fields[name]=x;return x}
+ const name=add('name','名前',null,'');if(copy)name.value+='（複製）';name.maxLength=120;
+ add('description','説明',null,'');fields.description.maxLength=1000;
+ const mode=add('mode','方式',[['rule','ルール'],['llm','LLM'],['hybrid','ルール＋LLM']],'hybrid');
+ const models=state.models.filter(m=>m.published&&m.seen&&m.backend_enabled&&arr(m.endpoints).includes('POST /v1/chat/completions')).map(m=>[m.public_id,m.public_id]);if(cfg.model&&!models.some(m=>m[0]===cfg.model))models.push([cfg.model,cfg.model+'（利用不可）']);
+ const model=add('model','ヨミLLM',[['','選択してください'],...models],'');
+ const effort=add('reasoning_effort','Reasoning Effort',['auto','none','low','medium','high'].map(v=>[v,v]),'none');const tm=add('timeout','タイムアウト（秒）',null,2);tm.min='0.1';tm.max='120';tm.step='0.1';
+ for(const [n,label,def] of [['prompt','システムプロンプト','音声合成用の読みを補正してください．意味・内容・語順・句読点を維持し，誤読しそうな部分だけ修正してください．文章全体をひらがなに変換してはいけません．曜日の略記は曜日名に展開してください．修正不要なら原文をそのまま出力してください．変換後の文章だけを出力し，説明や引用符は付けないでください．'],['dictionary','ユーザ辞書（1行に 表記=読み）','']]){const l=node('label',label),x=node('textarea');x.value=cfg[n]??def;x.rows=4;l.append(x);d.append(l);fields[n]=x}
+ const update=()=>{for(const x of [model,effort,tm,fields.prompt])x.parentElement.classList.toggle('hidden',mode.value==='rule');fields.dictionary.parentElement.classList.toggle('hidden',mode.value==='llm')};mode.onchange=update;update();
+ const actions=node('div');actions.className='editor-actions';actions.append(actionButton('キャンセル',()=>d.remove()),actionButton('保存',async()=>{const data=Object.fromEntries(Object.entries(fields).map(([n,x])=>[n,x.type==='number'?Number(x.value):x.value]));const editing=cfg.id&&!copy;const r=await act(()=>api('yomi/profiles'+(editing?'/'+encodeURIComponent(cfg.id):''),editing?'PUT':'POST',data));if(r)d.remove()},'primary'));d.append(actions);name.focus();
+}
+function renderYomi(){const body=makeTable(E('yomi-list'),['名前','説明','方式','ヨミLLM','Reasoning Effort','タイムアウト（秒）','利用キー数','操作']);for(const p of state.yomi_profiles||[]){const tr=node('tr');const count=state.keys.filter(k=>k.yomi_profile_id===p.id).length;for(const v of [p.name,p.description||'—',p.mode,p.mode==='rule'?'—':p.model,p.mode==='rule'?'—':p.reasoning_effort,p.mode==='rule'?'—':String(p.timeout),String(count)])appendCell(tr,v);appendActions(tr,[['編集',()=>yomiProfileEditor(p)],['複製',()=>yomiProfileEditor(p,true)],['削除',()=>{if(count){say('利用中のヨミフィルタは削除できません．');return}if(confirm(p.name+' を削除しますか？'))act(()=>api('yomi/profiles/'+encodeURIComponent(p.id),'DELETE'))},'danger']]);body.append(tr);}}
+E('yomi-add').onclick=()=>yomiProfileEditor();
+function keyEditSection(parent,title){const d=node('div');d.className='key-edit-section';const h=node('div',title);h.className='key-edit-heading';d.append(h);parent.append(d);return d}
+function keyEditLine(parent){const d=node('div');d.className='key-edit-line';parent.append(d);return d}
+function yomiEditor(k,parent){
+ const cfg=JSON.parse(k.yomi||'{}'),section=keyEditSection(parent,'TTSヨミ'),d=keyEditLine(section);const l=node('label','ヨミフィルタ'),sel=node('select');l.className='inline-label';sel.append(new Option('使用しない',''),...(state.yomi_profiles||[]).map(p=>new Option(p.name,p.id)));sel.value=k.yomi_profile_id||'';l.append(sel);d.append(l);
+ const options=node('div');options.className='key-yomi-options';d.append(options);const fields={};function add(name,label,def){const l=node('label'),x=node('input');l.className='inline-label';x.type=typeof def==='boolean'?'checkbox':'text';if(x.type==='checkbox'){x.checked=cfg[name]??def;l.append(x,node('span',label))}else{x.value=cfg[name]??def;l.append(node('span',label),x)}options.append(l);fields[name]=x}
+ const target=node('span','適用対象');target.className='item-label';options.append(target);
+ add('speech','通常TTS',true);if(!k.backend_id)add('realtime','Realtime',true);else{add('path','対象パス','/v1/audio/speech');add('field','テキストフィールド','input')}
+ const update=()=>options.classList.toggle('hidden',!sel.value);sel.onchange=update;update();
+ return ()=>({yomi_profile_id:sel.value||null,yomi_binding:Object.fromEntries(Object.entries(fields).map(([n,x])=>[n,x.type==='checkbox'?x.checked:x.value]))});
+}
 function editKey(k,card){const s=node('div');s.className='editor-card';
  const h=node('strong',k.backend_id?'パススルーキーの期限・状態を編集':'統合キーの権限・期限を編集');s.append(h);
  if(k.backend_id){
    s.append(node('div','対象バックエンドID: '+k.backend_id));
-   const dl=node('label','有効期限（日本時間，空欄は無期限）'),di=node('input');di.type='datetime-local';if(k.expires_at!=null)di.value=new Date(k.expires_at*1000+9*3600000).toISOString().slice(0,16);dl.append(di);s.append(dl);
-   const enL=node('label'),en=node('input');en.type='checkbox';en.checked=!!k.enabled;enL.className='inline-label';enL.append(en,node('span','キーを有効にする'));s.append(enL);
-   const actions=node('div');actions.className='editor-actions';actions.append(actionButton('キャンセル',()=>s.remove()),actionButton('保存',async()=>{try{let expires=null;if(di.value){const ms=Date.parse(di.value+':00+09:00');if(!Number.isFinite(ms))throw Error('期限が不正です');expires=Math.floor(ms/1000)}const r=await act(()=>api('keys/'+k.id,'PATCH',{expires_at:expires,enabled:en.checked}),'キー設定を変更しました');if(r)s.remove()}catch(err){say(err.message)}},'primary'));s.append(actions);card.append(s);return;
+   const getYomi=yomiEditor(k,s);const status=keyEditLine(keyEditSection(s,'有効期限・状態'));
+   const dl=node('label','有効期限（日本時間，空欄は無期限）'),di=node('input');di.type='datetime-local';if(k.expires_at!=null)di.value=new Date(k.expires_at*1000+9*3600000).toISOString().slice(0,16);dl.className='inline-label';dl.append(di);status.append(dl);
+   const enL=node('label'),en=node('input');en.type='checkbox';en.checked=!!k.enabled;enL.className='inline-label';enL.append(en,node('span','キーを有効にする'));status.append(enL);
+   const actions=node('div');actions.className='editor-actions';actions.append(actionButton('キャンセル',()=>s.remove()),actionButton('保存',async()=>{try{let expires=null;if(di.value){const ms=Date.parse(di.value+':00+09:00');if(!Number.isFinite(ms))throw Error('期限が不正です');expires=Math.floor(ms/1000)}const r=await act(()=>api('keys/'+k.id,'PATCH',{expires_at:expires,enabled:en.checked,...getYomi()}),'キー設定を変更しました');if(r)s.remove()}catch(err){say(err.message)}},'primary'));s.append(actions);card.append(s);return;
  }
- const l=node('div','許可するAPIエンドポイント');l.className='item-label';s.append(l);
- const cs=node('div');cs.className='chips';makeChecks(cs,KEY_CAPS,'ec-',arr(k.capabilities).includes('*')?KEY_CAPS.map(c=>c[0]):arr(k.capabilities));s.append(cs);
- const ac=node('label'),all=node('input');all.type='checkbox';all.checked=arr(k.capabilities).includes('*');ac.className='inline-label';ac.append(all,node('span','すべてのエンドポイント'));s.append(ac);
+ const permissions=keyEditSection(s,'アクセス権限');const capRow=node('div');capRow.className='key-permission-group';permissions.append(capRow);const l=node('div','許可するAPIエンドポイント');l.className='item-label';capRow.append(l);
+ const cs=node('div');cs.className='chips';makeChecks(cs,KEY_CAPS,'ec-',arr(k.capabilities).includes('*')?KEY_CAPS.map(c=>c[0]):arr(k.capabilities));permissions.append(cs);
+ const ac=node('label'),all=node('input');all.type='checkbox';all.checked=arr(k.capabilities).includes('*');ac.className='inline-label';ac.append(all,node('span','すべてのエンドポイント'));capRow.append(ac);
  cs.classList.toggle('hidden',all.checked);all.onchange=()=>cs.classList.toggle('hidden',all.checked);
- const ml=node('label','利用可能なモデル');const sel=node('div');sel.className='chips';const allModels=node('input');allModels.type='checkbox';
+ const modelRow=node('div');modelRow.className='key-permission-group';permissions.append(modelRow);const ml=node('div','利用可能なモデル');ml.className='item-label';const sel=node('div');sel.className='chips';const allModels=node('input');allModels.type='checkbox';
  allModels.checked=arr(k.models).includes('*');const allL=node('label');allL.className='inline-label';allL.append(allModels,node('span','すべての公開モデル'));
  const modelItems=state.models.filter(m=>m.published&&state.backends.some(b=>b.id===m.backend_id&&b.enabled)).map(m=>[m.public_id,m.public_id]).concat(realtimeKeyModels());makeChecks(sel,modelItems,'edit-model-',arr(k.models));sel.classList.toggle('hidden',allModels.checked);allModels.onchange=()=>sel.classList.toggle('hidden',allModels.checked);
- s.append(ml,allL,sel);
- const dl=node('label','有効期限（日本時間，空欄は無期限）'),di=node('input');di.type='datetime-local';if(k.expires_at!=null)di.value=new Date(k.expires_at*1000+9*3600000).toISOString().slice(0,16);dl.append(di);s.append(dl);
- const enabled=node('label'),en=node('input');en.type='checkbox';en.checked=!!k.enabled;enabled.className='inline-label';enabled.append(en,node('span','キーを有効にする'));s.append(enabled);
- const actions=node('div');actions.className='editor-actions';const b=node('button','保存');b.className='primary';b.type='button';b.onclick=async()=>{try{let expires=null;if(di.value){const ms=Date.parse(di.value+':00+09:00');if(!Number.isFinite(ms))throw Error('期限が不正です');expires=Math.floor(ms/1000)}const caps=all.checked?['*']:checkedIn(cs),models=allModels.checked?['*']:checkedIn(sel);if(!caps.length||!models.length)throw Error('エンドポイントとモデルを選択してください');const r=await act(()=>api('keys/'+k.id,'PATCH',{capabilities:caps,models,expires_at:expires,enabled:en.checked}),'キー設定を変更しました');if(r)s.remove()}catch(err){say(err.message)}};
+ modelRow.append(ml,allL);permissions.append(sel);
+ const getYomi=yomiEditor(k,s);const status=keyEditLine(keyEditSection(s,'有効期限・状態'));
+ const dl=node('label','有効期限（日本時間，空欄は無期限）'),di=node('input');di.type='datetime-local';if(k.expires_at!=null)di.value=new Date(k.expires_at*1000+9*3600000).toISOString().slice(0,16);dl.className='inline-label';dl.append(di);status.append(dl);
+ const enabled=node('label'),en=node('input');en.type='checkbox';en.checked=!!k.enabled;enabled.className='inline-label';enabled.append(en,node('span','キーを有効にする'));status.append(enabled);
+ const actions=node('div');actions.className='editor-actions';const b=node('button','保存');b.className='primary';b.type='button';b.onclick=async()=>{try{let expires=null;if(di.value){const ms=Date.parse(di.value+':00+09:00');if(!Number.isFinite(ms))throw Error('期限が不正です');expires=Math.floor(ms/1000)}const caps=all.checked?['*']:checkedIn(cs),models=allModels.checked?['*']:checkedIn(sel);if(!caps.length||!models.length)throw Error('エンドポイントとモデルを選択してください');const r=await act(()=>api('keys/'+k.id,'PATCH',{capabilities:caps,models,expires_at:expires,enabled:en.checked,...getYomi()}),'キー設定を変更しました');if(r)s.remove()}catch(err){say(err.message)}};
  actions.append(actionButton('キャンセル',()=>s.remove()),b);s.append(actions);card.append(s);
 }
 

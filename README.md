@@ -215,3 +215,11 @@ Tools: `get_current_time` (IANA timezone), `get_calendar` (year/month), `calcula
 ### HTTPS and private certificate authorities
 
 The default systemd service sets `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`. Register private CAs in the OS trust store. Web search and web fetch explicitly use the Python default SSL context without environment-derived HTTP proxies. Certificate and hostname verification remain enabled.
+
+### TTS reading filter (TTS Yomi)
+
+Register reusable reading-filter profiles in the TTS Yomi tab. Choose rules, LLM or hybrid, a registered chat model, independent reasoning effort (default none), a prompt and dictionary (`source=reading`, one per line). SSE conversion has a total deadline of two seconds by default and falls back to the original text on timeout, errors or incomplete output.
+
+Assign a profile in API Keys. Standard keys independently enable speech and Realtime; passthrough keys specify an exact POST path and a top-level JSON or multipart text field. Uploaded file bytes are preserved. Ambiguous multipart fields and multiline replacements are passed through unchanged. Existing per-key configurations are migrated automatically. Assigned profiles cannot be deleted. Edits apply to subsequent HTTP requests; reconnect Realtime sessions.
+
+In API Test > TTS, select a registered profile for reading-only conversion or optional preprocessing before Speech synthesis. The reading-only report includes output, elapsed time, first reasoning/content data times, character counts and fallback status. Tests use administrator authentication and do not change saved settings.
