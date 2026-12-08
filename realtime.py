@@ -119,7 +119,16 @@ def validate_profile(store, kind, p):
     selected=p.get('builtin_tools',[])
     if not isinstance(selected,list) or any(not isinstance(x,str) or x not in builtin_tools.TOOLS for x in selected) or len(set(selected))!=len(selected): raise HTTPException(400,'Invalid built-in tool list')
     if selected and not p.get('llm'): raise HTTPException(400,'Tools require an LLM')
-    return dict(builtin_tools=selected,mcp_servers=mcp_servers,reasoning_effort=effort,id=p['id'],stt=p['stt'],llm=p.get('llm',''),tts=p.get('tts',''),voice=voice,threshold=threshold,silence_ms=silence,prefix_ms=prefix,speech_start_ms=speech_start,tts_rate=rate)
+    vision_enabled=p.get('vision_enabled',False)
+    if not isinstance(vision_enabled,bool) or (vision_enabled and not p.get('llm')): raise HTTPException(400,'Invalid vision setting; vision requires an LLM')
+    audio_enabled=p.get('audio_enabled',False)
+    if not isinstance(audio_enabled,bool) or (audio_enabled and not p.get('llm')): raise HTTPException(400,'Invalid audio input setting; direct audio requires an LLM')
+    limits={}
+    for name,default,maximum in [('vision_image_mib',5,10),('vision_max_images',32,64),('vision_total_mib',32,64)]:
+        value=p.get(name,default)
+        if isinstance(value,bool) or not isinstance(value,int) or not 1<=value<=maximum: raise HTTPException(400,'Invalid vision limit: '+name)
+        limits[name]=value
+    return dict(audio_enabled=audio_enabled,vision_enabled=vision_enabled,**limits,builtin_tools=selected,mcp_servers=mcp_servers,reasoning_effort=effort,id=p['id'],stt=p['stt'],llm=p.get('llm',''),tts=p.get('tts',''),voice=voice,threshold=threshold,silence_ms=silence,prefix_ms=prefix,speech_start_ms=speech_start,tts_rate=rate)
 
 class Silero:
     """Per-session recurrent state; shared ONNX runtime session, CPU only."""
@@ -179,6 +188,104 @@ def tool_settings(config):
     return converted,choice
 
 
+def image_part(part, profile):
+    if not profile.get('vision_enabled',False) or not profile.get('llm'):
+        raise ValueError('Image input is disabled for this Realtime profile')
+    url=part.get('image_url'); detail=part.get('detail')
+    if detail not in (None,'auto','low','high'): raise ValueError('Invalid input_image detail')
+    if not isinstance(url,str): raise ValueError('input_image requires a JPEG or PNG base64 data URL')
+    prefix,sep,encoded=url.partition(',')
+    if not sep or prefix not in ('data:image/jpeg;base64','data:image/png;base64'):
+        raise ValueError('input_image requires a JPEG or PNG base64 data URL')
+    limit=profile.get('vision_image_mib',5)*1024*1024
+    if len(encoded)>4*((limit+2)//3): raise ValueError('Image exceeds per-image size limit')
+    try: raw=base64.b64decode(encoded,validate=True)
+    except (ValueError,binascii.Error): raise ValueError('Invalid input_image base64') from None
+    if len(raw)>limit: raise ValueError('Image exceeds per-image size limit')
+    if not (raw.startswith(b'\x89PNG\r\n\x1a\n') if prefix.startswith('data:image/png') else raw.startswith(b'\xff\xd8\xff')):
+        raise ValueError('Image data does not match JPEG/PNG MIME type')
+    image={'url':url}
+    if detail is not None: image['detail']=detail
+    return {'type':'image_url','image_url':image},len(raw)
+
+
+MAX_ITEM_AUDIO_BYTES = 48000 * 120
+
+MAX_SESSION_AUDIO_BYTES = 32 * 1024 * 1024
+
+def uploaded_audio_parts(item):
+    """Validate raw PCM without invoking STT."""
+    result=[]; total=0
+    for index, part in enumerate(item.get('content') or []):
+        if not isinstance(part,dict) or part.get('type')!='input_audio': continue
+        if item.get('role')!='user': raise ValueError('input_audio is only supported for user messages')
+        encoded=part.get('audio')
+        if not isinstance(encoded,str) or len(encoded)>4*((MAX_ITEM_AUDIO_BYTES+2)//3):
+            raise ValueError('Invalid input_audio or audio duration exceeds 120 seconds')
+        try: raw=base64.b64decode(encoded,validate=True)
+        except (ValueError,binascii.Error): raise ValueError('Invalid input_audio base64') from None
+        total+=len(raw)
+        if len(raw)<4800 or len(raw)%2 or total>MAX_ITEM_AUDIO_BYTES:
+            raise ValueError('Invalid input_audio PCM (100 ms minimum, 120 seconds per item maximum)')
+        result.append((index,raw))
+    return result
+
+
+def message_entry(item, profile, history):
+    role=item.get('role'); content=item.get('content')
+    if role not in ('user','assistant','system'): raise ValueError('Unsupported message role')
+    if not isinstance(content,list) or not content: raise ValueError('Invalid conversation item: empty or invalid content')
+    parts=[]; sizes=[]; audio_sizes=[]
+    uploads=dict(uploaded_audio_parts(item))
+    if uploads and (not profile.get('audio_enabled',False) or not profile.get('llm')): raise ValueError('Direct audio input is disabled for this Realtime profile')
+    if sum(h.get('_audio_bytes',0) for h in history)+sum(map(len,uploads.values()))>MAX_SESSION_AUDIO_BYTES: raise ValueError('Session audio capacity exceeded; delete an audio item first')
+    for index,part in enumerate(content):
+        if not isinstance(part,dict): raise ValueError('Invalid conversation content part')
+        kind=part.get('type')
+        if kind in ('input_text','output_text','text') or (kind is None and 'text' in part):
+            text=part.get('text')
+            if not isinstance(text,str): raise ValueError('Invalid text content')
+            parts.append({'type':'text','text':text})
+        elif kind=='input_image':
+            if role!='user': raise ValueError('input_image is only supported for user messages')
+            image,size=image_part(part,profile); parts.append(image); sizes.append(size)
+            if len(sizes)>profile.get('vision_max_images',32) or sum(sizes)>profile.get('vision_total_mib',32)*1024*1024:
+                raise ValueError('Session image capacity exceeded')
+        elif kind=='input_audio':
+            raw=uploads[index]; audio_sizes.append(len(raw))
+            parts.append({'type':'input_audio','input_audio':{'data':base64.b64encode(wav_bytes(raw)).decode('ascii'),'format':'wav'}})
+        else:
+            raise ValueError('Unsupported conversation content type: '+(kind if isinstance(kind,str) and re.fullmatch(r'[a-z_]{1,64}',kind) else 'unknown'))
+    if sizes:
+        old=[n for h in history for n in h.get('_image_sizes',[])]
+        if len(old)+len(sizes)>profile.get('vision_max_images',32) or sum(old)+sum(sizes)>profile.get('vision_total_mib',32)*1024*1024:
+            raise ValueError('Session image capacity exceeded; delete an image item first')
+    if sizes or audio_sizes:
+        return {'id':item['id'],'role':role,'content':parts,'_image_sizes':sizes,'_audio_bytes':sum(audio_sizes),'_uploaded_audio':bool(audio_sizes)}
+    text=''.join(p['text'] for p in parts)
+    if not text: raise ValueError('Invalid conversation item: empty text')
+    return {'id':item['id'],'role':role,'content':text}
+
+
+def merge_vision_users(messages):
+    # Preserve text-only requests and tool boundaries. Merge only adjacent user
+    # messages in a run containing multimodal content, without mutating session history.
+    result=[]; i=0
+    while i<len(messages):
+        j=i+1
+        if messages[i]['role']=='user':
+            while j<len(messages) and messages[j]['role']=='user': j+=1
+        run=messages[i:j]
+        if len(run)>1 and any(isinstance(m.get('content'),list) for m in run):
+            parts=[]
+            for m in run:
+                c=m['content']; parts.extend(c if isinstance(c,list) else [{'type':'text','text':c}])
+            result.append({'role':'user','content':parts})
+        else: result.extend(run)
+        i=j
+    return result
+
+
 def chat_messages(history):
     results={item.get('tool_call_id') for item in history if item['role']=='tool'}
     valid=set(); messages=[]
@@ -192,7 +299,7 @@ def chat_messages(history):
                 if not msg.get('content'):continue
         if msg['role']=='tool' and msg.get('tool_call_id') not in valid:continue
         messages.append(msg)
-    return messages
+    return merge_vision_users(messages)
 
 
 class ToolCallStream:
@@ -364,7 +471,15 @@ class Session:
                 item=copy.deepcopy(e['item']); item['id']=item.get('id') or uid('item'); item['status']='completed'
                 if any(h['id']==item['id'] for h in self.history): raise ValueError('Duplicate item ID')
                 previous=self.history[-1]['id'] if self.history else None
+                anchor=e.get('previous_item_id'); insertion=len(self.history)
+                if anchor is not None:
+                    if anchor=='root': insertion=0; previous=None
+                    else:
+                        index=next((i for i,h in enumerate(self.history) if h['id']==anchor),None)
+                        if index is None: raise ValueError('Unknown previous_item_id')
+                        insertion=index+1; previous=anchor
                 if item.get('type')=='function_call_output':
+                    if anchor is not None: raise ValueError('Explicit insertion of function outputs is not supported')
                     call_id=item['call_id']; output=item['output']
                     if call_id in self.mcp_call_ids: raise ValueError('MCP outputs are server-managed')
                     if not isinstance(output,str): raise ValueError('Function output must be a string')
@@ -373,13 +488,13 @@ class Session:
                     entry={'id':item['id'],'role':'tool','tool_call_id':call_id,'content':output}
                     self.pending_client_calls.discard(call_id)
                 else:
-                    role=item.get('role'); text=''.join(c.get('text','') for c in item.get('content',[]))
-                    if role not in ('user','assistant','system') or not text: raise ValueError('Unsupported conversation item')
-                    entry={'id':item['id'],'role':role,'content':text}
+                    if item.get('type')!='message': raise ValueError('Unsupported conversation item type: '+(item['type'] if isinstance(item.get('type'),str) and re.fullmatch(r'[a-z_]{1,64}',item['type']) else 'unknown'))
+                    entry=message_entry(item,self.p,self.history)
                 if entry['role']=='tool' and (self.p.get('mcp_servers') or self.p.get('builtin_tools')): self.append_tool_result(entry)
-                else: self.history.append(entry)
+                else: self.history.insert(insertion,entry)
                 await self.event('conversation.item.added',item=item,previous_item_id=previous); await self.event('conversation.item.done',item=item)
             elif t=='conversation.item.truncate':
+                if any(h['id']==e['item_id'] and (h.get('_image_sizes') or h.get('_uploaded_audio')) for h in self.history): raise ValueError('Uploaded items must be deleted, not audio-truncated')
                 # Without word timing, discard the entire interrupted assistant turn rather than retain unplayed text.
                 self.history=[h for h in self.history if h['id']!=e['item_id']]; await self.event('conversation.item.truncated',item_id=e['item_id'],content_index=e['content_index'],audio_end_ms=e['audio_end_ms'])
             elif t=='conversation.item.delete':
@@ -425,15 +540,18 @@ class Session:
     def upstream(self,model,ep):
         m=model_for(self.store,model,ep); b=next(b for b in self.store.backends() if b['id']==m['backend_id']); key=self.upstream_key(b)
         return b['url'],m['upstream_id'],{'Authorization':'Bearer '+key} if key else {}
+    async def recognize(self,raw):
+        url,mid,h=self.upstream(self.p['stt'],'POST /v1/audio/transcriptions'); data={'model':mid,'response_format':'json'}
+        tr=self.config['audio']['input'].get('transcription') or {}
+        for k in ('language','prompt'):
+            if tr.get(k):data[k]=tr[k]
+        r=await self.app.state.client.post(url+'/audio/transcriptions',headers=h,data=data,files={'file':('speech.wav',wav_bytes(raw),'audio/wav')},timeout=120); await check_upstream(r, 'STT'); text=r.json()['text']
+        text=(text or '').strip()
+        return text
     async def transcribe(self,raw,item,auto,turn=None):
         obj={'id':item,'type':'message','role':'user','status':'completed','content':[{'type':'input_audio','transcript':None}]}
         try:
-            url,mid,h=self.upstream(self.p['stt'],'POST /v1/audio/transcriptions'); data={'model':mid,'response_format':'json'}
-            tr=self.config['audio']['input'].get('transcription') or {}
-            for k in ('language','prompt'):
-                if tr.get(k):data[k]=tr[k]
-            r=await self.app.state.client.post(url+'/audio/transcriptions',headers=h,data=data,files={'file':('speech.wav',wav_bytes(raw),'audio/wav')},timeout=120); await check_upstream(r, 'STT'); text=r.json()['text']
-            text=(text or '').strip()
+            text=await self.recognize(raw)
             if not text:
                 self.trace('STATE','empty_transcription_discarded',{'item_id':item})
                 await self.event('conversation.item.deleted',item_id=item)

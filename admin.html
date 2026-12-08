@@ -105,6 +105,22 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 .key-permission-group{display:flex;align-items:center;flex-wrap:wrap;gap:6px 16px;margin:5px 0}
 .editor-card .key-permission-group label{margin:0}
 .key-permission-group .item-label{min-width:12em}
+/* Realtime profile editor: grouped, compact settings. */
+.rt-profile-editor{display:block;margin:12px 0;padding:14px 16px;border:1px solid var(--line);border-radius:8px;scroll-margin-top:12px}
+.rt-profile-editor .rt-heading{font-size:.95rem;font-weight:650;margin:0 0 8px;overflow-wrap:anywhere}
+.rt-profile-editor .rt-group{border-top:1px solid var(--line);margin:10px 0 0;padding:9px 0 0;min-width:0}
+.rt-profile-editor .rt-group-title{font-size:.83rem;font-weight:650;margin:0 0 6px}
+.rt-profile-editor .rt-fields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px 12px;align-items:start}
+.rt-profile-editor .rt-fields>label{margin:0;min-width:0;font-size:.82rem}
+.rt-profile-editor .rt-fields>label>input:not([type=checkbox]),.rt-profile-editor .rt-fields>label>select{display:block;width:100%;max-width:none;box-sizing:border-box;margin-top:3px}
+.rt-profile-editor .rt-wide{grid-column:span 2}
+.rt-profile-editor .rt-vision-line{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px}
+.rt-profile-editor .rt-vision-line label{margin:0}
+.rt-profile-editor .rt-tools{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 18px}
+.rt-profile-editor .rt-tools .chips{margin-top:5px}
+.rt-profile-editor .rt-note{font-size:.78rem;opacity:.75;margin:5px 0 0}
+@media(max-width:1000px){.rt-profile-editor .rt-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:550px){.rt-profile-editor .rt-fields,.rt-profile-editor .rt-tools{grid-template-columns:1fr}.rt-profile-editor .rt-wide{grid-column:auto}}
 </style></head><body>
 <header><div><h1>OpenAI-Compat-Gateway</h1></div><div class="header-actions"><div class="language-switch" role="group" aria-label="Language"><button type="button" data-lang="ja" aria-pressed="true">JA</button><button type="button" data-lang="en" aria-pressed="false">EN</button></div><button id="logout" style="display:none">ログアウト</button></div></header><p aria-live="polite" id="message" role="status"></p>
 <section class="hidden" id="setup"><h2>初回セットアップ</h2><p>管理者パスワードを登録してください．初回登録前は誰でも登録可能です．</p><form id="setup-form"><label>パスワード（12文字以上）<input id="setup-password" minlength="12" required="" type="password"/></label><label>確認<input id="setup-confirm" minlength="12" required="" type="password"/></label><button class="primary">管理者を登録</button></form></section>
@@ -138,6 +154,32 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 (function(){
 'use strict';
 const translations = {
+  "Realtimeプロファイル編集": "Edit Realtime profile",
+  "Realtimeプロファイル追加": "Add Realtime profile",
+  "基本設定": "Basic settings",
+  "音声認識（STT）": "Speech recognition (STT)",
+  "会話モデル（LLM）": "Conversation model (LLM)",
+  "音声合成（TTS）": "Speech synthesis (TTS)",
+  "発話検出（VAD）": "Voice activity detection (VAD)",
+  "画像入力（Vision）": "Image input (Vision)",
+  "画像入力を許可する": "Allow image input",
+  "画像対応LLMが必要です．": "An image-capable LLM is required.",
+  "ツール連携": "Tool integration",
+  "公開ID": "Public ID",
+  "STTモデル": "STT model",
+  "LLMモデル（ASRのみの場合は空欄）": "LLM model (empty for ASR only)",
+  "Reasoning Effort（auto は未指定）": "Reasoning Effort (auto = unspecified)",
+  "TTSモデル": "TTS model",
+  "既定音声ID": "Default voice ID",
+  "VAD閾値": "VAD threshold",
+  "発話開始判定（ms）": "Speech start (ms)",
+  "発話終了判定（ms）": "Silence duration (ms)",
+  "発話前保持（ms）": "Prefix padding (ms)",
+  "TTS PCMサンプルレート（Hz）": "TTS PCM sample rate (Hz)",
+  "画像1枚の上限（MiB）": "Per-image limit (MiB)",
+  "画像保持枚数": "Maximum image count",
+  "画像総容量（MiB）": "Total image limit (MiB)",
+  "登録なし": "None registered",
   "TTSヨミ": "TTS Yomi",
   "アクセス権限": "Access permissions",
   "有効期限・状態": "Expiration and status",
@@ -471,17 +513,40 @@ function appendActions(tr,buttons){const cell=appendCell(tr,'');const area=node(
 function realtimeKeyModels(){return (state.realtime||[]).map(m=>[m.id,m.id]);}
 function audioEditor(kind,p={}){
  const voice=kind==='voice', root=E(voice?'voice-editor':'rt-editor');root.replaceChildren();
- const form=node('form');form.className='panel editor-grid';const fields={};
- function field(name,label,value='',options=null){const l=node('label',label);const input=node(options?'select':'input');if(options){input.append(...options.map(x=>new Option(x||'—',x)));}else input.type='text';if(!options||options.includes(value))input.value=value??'';fields[name]=input;l.append(input);form.append(l);return input;}
+ const form=node('form');form.className=voice?'panel editor-grid':'rt-profile-editor';const fields={};let target=form;
+ function group(title,cls='rt-fields'){
+  const section=node('div');section.className='rt-group';const heading=node('h3',title);heading.className='rt-group-title';const body=node('div');body.className=cls;section.append(heading,body);form.append(section);target=body;return body;
+ }
+ function field(name,label,value='',options=null,wide=false){
+  const l=node('label',label);const input=node(options?'select':'input');
+  if(options){input.append(...options.map(x=>new Option(x||'—',x)));if(!voice&&value&&!options.includes(value))input.append(new Option(value,value));}else input.type='text';
+  if(!options||[...input.options].some(o=>o.value===value))input.value=value??'';
+  fields[name]=input;l.append(input);if(wide)l.className='rt-wide';target.append(l);return input;
+ }
  const models=ep=>state.models.filter(m=>m.published&&m.seen&&m.backend_enabled&&arr(m.endpoints).includes(ep)).map(m=>m.public_id);
- const id=field('id','公開ID',p.id);id.required=true;id.readOnly=!!p.id;
- if(voice){field('tts','TTSモデル',p.tts,models('POST /v1/audio/speech'));field('upstream_voice','バックエンド音声ID',p.upstream_voice);const l=node('label','追加パラメータ（JSON）');const a=node('textarea');a.rows=5;a.value=JSON.stringify(p.extra||{},null,2);fields.extra=a;l.append(a);form.append(l);}
- else{field('stt','STTモデル',p.stt,models('POST /v1/audio/transcriptions'));field('llm','LLMモデル（ASRのみの場合は空欄）',p.llm,['',...models('POST /v1/chat/completions')]);field('reasoning_effort','Reasoning Effort（auto は未指定）',p.reasoning_effort||'auto',['auto','none','low','medium','high']);field('tts','TTSモデル',p.tts,['',...models('POST /v1/audio/speech')]);field('voice','既定音声ID',p.voice);field('threshold','VAD閾値',p.threshold??0.5);field('speech_start_ms','発話開始判定（ms）',p.speech_start_ms??160);field('silence_ms','発話終了判定（ms）',p.silence_ms??400);field('prefix_ms','発話前保持（ms）',p.prefix_ms??300);field('tts_rate','TTS PCMサンプルレート（Hz）',p.tts_rate??24000);}
+ if(!voice){const heading=node('h3');heading.className='rt-heading';heading.append(node('span',p.id?'Realtimeプロファイル編集':'Realtimeプロファイル追加'));if(p.id)heading.append(document.createTextNode(' — '+p.id));form.append(heading);group('基本設定');}
+ const id=field('id','公開ID',p.id,null,!voice);id.required=true;id.readOnly=!!p.id;
  let mcpChecks=null,builtinChecks=null;
- if(!voice){const l=node('div','Built-in Tools');builtinChecks=node('div');builtinChecks.className='chips';makeChecks(builtinChecks,(state.builtin_tools||[]).map(t=>[t.name,t.name+(t.settings.enabled&&t.available?'':' (停止)')]),'rt-builtin-',p.builtin_tools||[]);l.append(builtinChecks);form.append(l);}
- if(!voice){const l=node('div','MCP Servers');mcpChecks=node('div');mcpChecks.className='chips';makeChecks(mcpChecks,(state.mcp_servers||[]).map(s=>[s.id,s.id+(s.enabled?'':' (停止)')]),'rt-mcp-',p.mcp_servers||[]);l.append(mcpChecks);form.append(l);}
- const save=node('button','保存');save.className='primary';form.append(save,actionButton('閉じる',()=>root.replaceChildren()));
- form.onsubmit=async e=>{e.preventDefault();try{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value]));if(voice)data.extra=JSON.parse(data.extra);else {data.mcp_servers=checkedIn(mcpChecks);data.builtin_tools=checkedIn(builtinChecks);}if(await act(()=>api('audio-profiles/'+kind,'POST',data)))root.replaceChildren();}catch(err){say(err.message)}};root.append(form);
+ if(voice){field('tts','TTSモデル',p.tts,models('POST /v1/audio/speech'));field('upstream_voice','バックエンド音声ID',p.upstream_voice);const l=node('label','追加パラメータ（JSON）');const a=node('textarea');a.rows=5;a.value=JSON.stringify(p.extra||{},null,2);fields.extra=a;l.append(a);form.append(l);}
+ else{
+  group('音声認識（STT）');field('stt','STTモデル',p.stt,models('POST /v1/audio/transcriptions'),true);
+  group('会話モデル（LLM）');field('llm','LLMモデル（ASRのみの場合は空欄）',p.llm,['',...models('POST /v1/chat/completions')],true);field('reasoning_effort','Reasoning Effort（auto は未指定）',p.reasoning_effort||'auto',['auto','none','low','medium','high'],true);
+  group('音声合成（TTS）');field('tts','TTSモデル',p.tts,['',...models('POST /v1/audio/speech')],true);field('voice','既定音声ID',p.voice);field('tts_rate','TTS PCMサンプルレート（Hz）',p.tts_rate??24000);
+  group('発話検出（VAD）');field('threshold','VAD閾値',p.threshold??0.5);field('speech_start_ms','発話開始判定（ms）',p.speech_start_ms??160);field('silence_ms','発話終了判定（ms）',p.silence_ms??400);field('prefix_ms','発話前保持（ms）',p.prefix_ms??300);
+  const visionGroup=group('マルチモーダル入力','rt-vision');const line=node('div');line.className='rt-vision-line';const l=node('label');l.className='inline-label';const toggle=node('input');toggle.type='checkbox';toggle.checked=!!p.vision_enabled;fields.vision_enabled=toggle;l.append(toggle,node('span','画像入力（Vision）'));const al=node('label');al.className='inline-label';const at=node('input');at.type='checkbox';at.checked=!!p.audio_enabled;fields.audio_enabled=at;al.append(at,node('span','音声直接入力（Audio）'));line.append(al);const note=node('span','対応するLLMが必要です．音声ファイルは文字起こししません．');note.className='rt-note';line.prepend(l);line.append(note);visionGroup.append(line);
+  const limits=node('div');limits.className='rt-fields';visionGroup.append(limits);target=limits;
+  for(const [name,label,value,max] of [['vision_image_mib','画像1枚の上限（MiB）',p.vision_image_mib??5,10],['vision_max_images','画像保持枚数',p.vision_max_images??32,64],['vision_total_mib','画像総容量（MiB）',p.vision_total_mib??32,64]]){const x=field(name,label,value);x.type='number';x.min='1';x.max=String(max);x.step='1';x.required=true;}
+  function updateVision(){limits.classList.toggle('hidden',!toggle.checked);for(const x of limits.querySelectorAll('input'))x.disabled=!toggle.checked;}
+  toggle.onchange=updateVision;updateVision();
+  const tools=group('ツール連携','rt-tools');
+  function toolGroup(title,items,prefix,selected){const l=node('div');l.append(node('span',title));const checks=node('div');checks.className='chips';makeChecks(checks,items,prefix,selected);if(!items.length)checks.append(node('small','登録なし'));l.append(checks);tools.append(l);return checks;}
+  builtinChecks=toolGroup('Built-in Tools',(state.builtin_tools||[]).map(t=>[t.name,t.name+(t.settings.enabled&&t.available?'':' (停止)')]),'rt-builtin-',p.builtin_tools||[]);
+  mcpChecks=toolGroup('MCP Servers',(state.mcp_servers||[]).map(s=>[s.id,s.id+(s.enabled?'':' (停止)')]),'rt-mcp-',p.mcp_servers||[]);
+ }
+ const save=node('button','保存');save.className='primary';const close=actionButton(voice?'閉じる':'キャンセル',()=>root.replaceChildren());
+ if(voice)form.append(save,close);else{const actions=node('div');actions.className='editor-actions';actions.append(close,save);form.append(actions);}
+ form.onsubmit=async e=>{e.preventDefault();try{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value]));if(voice)data.extra=JSON.parse(data.extra);else {data.vision_enabled=fields.vision_enabled.checked;data.audio_enabled=fields.audio_enabled.checked;for(const k of ['vision_image_mib','vision_max_images','vision_total_mib'])data[k]=Number(data[k]);data.mcp_servers=checkedIn(mcpChecks);data.builtin_tools=checkedIn(builtinChecks);}if(await act(()=>api('audio-profiles/'+kind,'POST',data)))root.replaceChildren();}catch(err){say(err.message)}};root.append(form);
+ if(!voice)form.scrollIntoView({block:'start',behavior:'auto'});
 }
 function renderAudio(){
  for(const [kind,rows,root] of [['voice',state.voices||[],'voice-list'],['realtime',state.realtime||[],'rt-list']]){

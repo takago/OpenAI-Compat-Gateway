@@ -213,3 +213,25 @@ Function calls, external MCP calls and built-in tools share one argument event p
 ### TTS reading filter
 
 The authenticated standard key's settings are captured at connection time. Sentence conversion and synthesis run in separate ordered tasks and are cancelled together on interruption. Display text, audio transcript, history and tool arguments remain unchanged. Reconnect to apply setting changes. See README.md for details.
+
+## Image input (Vision)
+
+Enable **Image input (Vision)** in the Realtime profile and select an image-capable Chat Completions LLM. Existing profiles default to disabled. Send a standard Realtime client event (no FusionVRM-specific extension):
+
+```json
+{"type":"conversation.item.create","item":{"id":"image_1","type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/jpeg;base64,...","detail":"auto"}]}}
+```
+
+Replace `...` with actual base64-encoded JPEG bytes. PNG is also supported. The server emits `conversation.item.added` and `conversation.item.done` without invoking the LLM. Wait for `conversation.item.done` before the next voice question or `response.create`. Images and text may share a message, and consecutive user items containing images are combined into one multimodal Chat Completions message upstream. Item IDs remain separate. Subsequent turns and tool rounds retain images until `conversation.item.delete` or session close. An image arriving after a request starts is not guaranteed to affect that request.
+
+Gateway-specific decoded-image defaults: 5 MiB per image, 32 images and 32 MiB total per session (configurable up to 10 MiB, 64 images and 64 MiB respectively). WebSocket/proxy frame limits also apply. No remote URL fetch, resizing, automatic eviction or disk persistence. Base64 and image signatures are checked; full image decoding is left to the upstream model. Image contents are not included in normal Gateway debug logs. An upstream error log enabled explicitly may still expose provider-echoed content. The backend must support image inputs and, for tool-enabled sessions, tools with image inputs. The browser Realtime test supports JPEG/PNG registration, deletion and a text question; microphone forwarding is paused during image registration, so speak after acknowledgment.
+
+This is a Realtime API subset, not full protocol emulation. Assistant audio history, direct function-call item creation and custom `response.create.input` remain unsupported. For live microphone audio use `input_audio_buffer.append` and `input_audio_buffer.commit` or server VAD. Unsupported item/content types now produce more specific errors. For explicit insertion use `previous_item_id` (message items only); avoid inserting within a tool-call/result sequence. For visual-triggered VAD, disable automatic response creation if necessary and send `response.create` only after the image acknowledgment and audio commit.
+
+Reference: https://developers.openai.com/api/reference/resources/realtime/client-events
+
+## Recorded audio input
+
+Enable `audio_enabled` (default false) in the Realtime profile and select an audio-capable LLM. Send a user `conversation.item.create` with `input_audio` containing base64 raw 24 kHz mono signed PCM16 little-endian (no WAV header). Gateway validates and retains the audio as a lossless PCM WAV in Chat Completions `input_audio` format. Registration emits `conversation.item.added` and `conversation.item.done` without STT, LLM inference or playback interruption. No transcription event is emitted for registered audio. Send `response.create` or a subsequent spoken question after acknowledgment. The upstream must support `input_audio` with WAV and streaming, and tools if used; unsupported audio is not silently transcribed. Images, audio and text may be mixed. Delete items using `conversation.item.delete`.
+
+Each part must be at least 100 ms, with at most 120 seconds total per item and 32 MiB raw PCM per session (Gateway-specific limits). Audio is retained in session memory, not persisted. The browser decodes supported files to 24 kHz mono PCM16; source files are limited to 32 MiB. Codec support varies by browser. The file selector follows the profile permissions. Microphone input continues to use the existing STT path; TTS, Yomi filters and tool streaming remain unchanged. Audio playback/retrieval and full native Realtime audio processing are not implemented.

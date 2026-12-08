@@ -40,6 +40,12 @@ def test_voice_and_realtime(tmp_path, monkeypatch):
         voice={'id':'calm','tts':'tts','upstream_voice':'original','extra':{'irodori':{'caption':'穏やか'}}}
         assert c.post('/admin/api/audio-profiles/voice',headers=adm,json=voice).status_code==200
         assert c.post('/admin/api/audio-profiles/realtime',headers=adm,json={'id':'local-realtime','stt':'stt','llm':'llm','tts':'tts','voice':'calm','reasoning_effort':'none'}).status_code==200
+        profiles=c.get('/admin/api/state').json()['realtime']
+        profile=next(p for p in profiles if p['id']=='local-realtime')
+        assert profile['audio_enabled'] is False
+        assert c.post('/admin/api/audio-profiles/realtime',headers=adm,json={**profile,'audio_enabled':True}).status_code==200
+        assert next(p for p in c.get('/admin/api/state').json()['realtime'] if p['id']=='local-realtime')['audio_enabled'] is True
+        assert c.post('/admin/api/audio-profiles/realtime',headers=adm,json={**profile,'audio_enabled':'true'}).status_code==400
         token=c.post('/admin/api/keys',headers=adm,json={'name':'test','capabilities':['WS /v1/realtime','audio_speech'],'models':['local-realtime','tts']}).json()['key']; auth={'Authorization':'Bearer '+token}
         assert {m['id'] for m in c.get('/v1/models',headers=auth).json()['data']}=={'tts','local-realtime'}
         assert c.post('/v1/audio/speech',headers=auth,json={'model':'tts','input':'test','voice':'calm'}).status_code==200

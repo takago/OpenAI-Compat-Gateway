@@ -263,3 +263,25 @@ Realtimeプロファイルの `builtin_tools` 配列で選択し，管理者に�
 ### ヨミフィルタ
 
 接続時の標準APIキー設定に従って，音声合成用の文だけを変換します．変換と音声合成は順序を保った別タスクで処理し，割り込み時は両方をキャンセルします．表示テキスト，音声トランスクリプト，会話履歴，ツール引数は原文のままです．設定変更は再接続時に反映されます．詳細はREADME.ja.mdを参照してください．
+
+## 画像入力（Vision）
+
+Realtimeプロファイルの画像入力を有効にし，画像対応のChat Completions LLMを指定します．既存プロファイルでは既定で無効です．クライアントはOpenAI公式形式で画像を登録します．
+
+```json
+{"type":"conversation.item.create","item":{"id":"image_1","type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/jpeg;base64,...","detail":"auto"}]}}
+```
+
+`...` は実際のBase64画像データに置き換えてください．JPEG・PNGに対応します．登録時は `conversation.item.added` と `conversation.item.done` が返り，LLMは呼び出しません．登録完了後に音声で質問するか，テキストを登録して `response.create` を送信してください．画像とテキストの混在，複数画像，ツール実行後の再推論に対応します．連続するユーザ項目に画像がある場合のみ，上流への送信時に一つのマルチモーダルメッセージへ結合します．項目IDは個別に保持します．画像は `conversation.item.delete` またはセッション終了まで保持されます．推論開始後に到着した画像がその推論に反映される保証はありません．
+
+Gateway独自の既定上限は，デコード後の画像1枚5MiB，32枚，総容量32MiBです（設定可能な最大値はそれぞれ10MiB，64枚，64MiB）．WebSocketやプロキシのメッセージサイズ制限も適用されます．画像URLの外部取得，自動縮小，自動削除，ディスクへの永続化は行いません．Base64と画像シグネチャを検証し，完全な画像デコードは上流側に委ねます．通常のデバッグログに画像本体を出力しません（上流エラー本文の明示的なログ有効化時は，上流が反映したデータに注意してください）．画像とツールを併用する場合はLLMと推論サーバ双方の対応が必要です．API TestのRealtime画面では画像登録・削除・テキスト質問を試せます．画像登録中はマイク送信を一時停止するので，登録完了後に発話してください．
+
+公式仕様の部分対応です．assistant音声履歴，直接のfunction_call登録，独自response入力は未対応です．マイク音声は従来の `input_audio_buffer.append` と `input_audio_buffer.commit` またはServer VADを利用してください．未対応項目のエラーを具体化しました．`previous_item_id` によるメッセージ挿入に対応しますが，ツール呼び出しと結果の間への挿入は避けてください．視覚連動VADで画像登録順序を確実にするには，必要に応じて自動応答を無効にし，画像の登録確認と音声コミット後に `response.create` を送信してください．
+
+公式仕様：https://developers.openai.com/api/reference/resources/realtime/client-events
+
+## 録音済み音声入力
+
+Realtimeプロファイルの `audio_enabled`（既定はfalse）を有効にし，音声対応LLMを選択します．`conversation.item.create` のユーザメッセージの `input_audio.audio` に24kHz・モノラル・符号付きPCM16リトルエンディアンの生データをBase64化して格納します．WAVヘッダは含めません．Gatewayは検証後，音声を情報損失なくPCM WAVに格納し，Chat Completionsの `input_audio` 形式で会話履歴に保持します．登録時は `conversation.item.added` と `conversation.item.done` のみ通知し，STT・LLM推論・再生割り込みは行いません．文字起こし完了イベントも通知しません．登録完了後に質問や `response.create` を送信してください．接続先はWAVの `input_audio` とストリーミング，必要に応じてツール併用に対応する必要があります．非対応時に自動的に文字起こしへ切り替えることはありません．画像・テキストとの混在が可能です．削除は `conversation.item.delete` を使用します．
+
+音声1部分は100ms以上，1会話項目あたり合計120秒以下，セッションあたり生PCM合計32MiB以下です（Gateway独自制限）．音声はセッションメモリに保持し，永続保存しません．テスト画面ではブラウザでデコード可能な音声を24kHzモノラルPCM16に変換します．元ファイルの上限は32MiBです．選択可能なファイル形式はプロファイルの許可設定に従います．マイク入力は従来どおりSTTを経由し，TTS・ヨミフィルタ・ツールのストリーミング処理は変更しません．音声の再生・再取得および公式Realtimeモデルの完全な音声直接処理には未対応です．

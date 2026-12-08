@@ -223,3 +223,7 @@ Register reusable reading-filter profiles in the TTS Yomi tab. Choose rules, LLM
 Assign a profile in API Keys. Standard keys independently enable speech and Realtime; passthrough keys specify an exact POST path and a top-level JSON or multipart text field. Uploaded file bytes are preserved. Ambiguous multipart fields and multiline replacements are passed through unchanged. Existing per-key configurations are migrated automatically. Assigned profiles cannot be deleted. Edits apply to subsequent HTTP requests; reconnect Realtime sessions.
 
 In API Test > TTS, select a registered profile for reading-only conversion or optional preprocessing before Speech synthesis. The reading-only report includes output, elapsed time, first reasoning/content data times, character counts and fallback status. Tests use administrator authentication and do not change saved settings.
+
+Realtime profiles can optionally accept JPEG/PNG image messages via the standard `conversation.item.create` / `input_image` event. See [Realtime documentation](REALTIME.md#image-input-vision).
+
+Recorded audio can also be registered with standard Realtime `input_audio` messages when direct audio input is enabled in the Realtime profile. Audio is forwarded to an audio-capable LLM without STT; the test page accepts images and browser-decodable audio files. See [Realtime documentation](REALTIME.md#recorded-audio-input).
