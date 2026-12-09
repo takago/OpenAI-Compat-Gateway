@@ -181,8 +181,12 @@ def tool_settings(config):
         converted.append({'type':'function','function':{k:tool[k] for k in ('name','description','parameters','strict') if k in tool}})
     choice=config.get('tool_choice','auto')
     if isinstance(choice,dict):
-        if choice.get('type')!='function' or choice.get('name') not in names: raise ValueError('Unknown selected function')
-        choice={'type':'function','function':{'name':choice['name']}}
+        if choice.get('type')=='mcp':
+            if not isinstance(choice.get('server_label'),str) or not choice['server_label'] or (choice.get('name') is not None and not isinstance(choice['name'],str)): raise ValueError('Invalid MCP tool choice')
+            if not config.get('_profile_mcp'): raise ValueError('No MCP tools registered')
+        else:
+            if choice.get('type')!='function' or choice.get('name') not in names: raise ValueError('Unknown selected function')
+            choice={'type':'function','function':{'name':choice['name']}}
     elif choice not in ('auto','none','required'): raise ValueError('Invalid tool_choice')
     if not tools and choice not in ('auto','none') and not config.get('_profile_mcp'): raise ValueError('No tools registered')
     return converted,choice
@@ -298,8 +302,38 @@ def chat_messages(history):
                 del msg['tool_calls']
                 if not msg.get('content'):continue
         if msg['role']=='tool' and msg.get('tool_call_id') not in valid:continue
+        if item.get('_truncated_audio') and not msg.get('tool_calls'):continue
         messages.append(msg)
     return merge_vision_users(messages)
+
+
+def response_input(items, profile, history):
+    """Build a private request context without adding items to the conversation."""
+    if not isinstance(items,list) or len(items)>100: raise ValueError('Invalid response.input array')
+    result=[]
+    for obj in items:
+        if not isinstance(obj,dict): raise ValueError('Invalid response input item')
+        item=copy.deepcopy(obj); kind=item.get('type')
+        if kind=='item_reference':
+            entry=next((h for h in history if h['id']==item.get('id')),None)
+            if entry is None: raise ValueError('Unknown response input item reference')
+            entry=copy.deepcopy(entry)
+        elif kind=='message':
+            item['id']=item.get('id') or uid('item')
+            if item.get('role')=='developer': item['role']='system'
+            entry=message_entry(item,profile,result)
+        elif kind=='function_call':
+            if not all(isinstance(item.get(k),str) and item[k] for k in ('call_id','name')) or not isinstance(item.get('arguments'),str): raise ValueError('Invalid function call input')
+            entry={'id':item.get('id') or uid('item'),'role':'assistant','content':None,'tool_calls':[{'id':item['call_id'],'type':'function','function':{'name':item['name'],'arguments':item['arguments']}}]}
+        elif kind=='function_call_output':
+            if not isinstance(item.get('call_id'),str) or not isinstance(item.get('output'),str): raise ValueError('Invalid function output input')
+            entry={'id':item.get('id') or uid('item'),'role':'tool','tool_call_id':item['call_id'],'content':item['output']}
+        else: raise ValueError('Unsupported response input item type')
+        if any(h['id']==entry['id'] for h in result): raise ValueError('Duplicate response input item ID')
+        result.append(entry)
+        sizes=[n for h in result for n in h.get('_image_sizes',[])]
+        if len(sizes)>profile.get('vision_max_images',32) or sum(sizes)>profile.get('vision_total_mib',32)*1024*1024 or sum(h.get('_audio_bytes',0) for h in result)>MAX_SESSION_AUDIO_BYTES: raise ValueError('Response input capacity exceeded')
+    return result
 
 
 class ToolCallStream:
@@ -314,7 +348,7 @@ class ToolCallStream:
         if idx not in self.calls:
             if self.mapping and len(self.calls)>=16: raise ValueError('Too many tool calls')
             cid=tc.get('id') or uid('call')
-            if cid in self.ids: cid=uid('call')
+            if cid in self.ids or self.session.parent is not None: cid=uid('call')
             self.ids.add(cid)
             self.calls[idx]={'alias':'','cid':cid,'fragments':[], 'arguments':'', 'item':None,'oi':None,'done':False,'running':False}
         c=self.calls[idx]
@@ -377,7 +411,7 @@ class ToolCallStream:
             if c['item'] is None: continue
             await self.finish(c)
             if c['running']:
-                await self.session.event('response.mcp_call.failed',item_id=c['item']['id'],output_index=c['oi'])
+                await self.session.event('response.mcp_call.failed',response_id=self.rid,item_id=c['item']['id'],output_index=c['oi'])
                 c['running']=False
 
 
@@ -386,6 +420,7 @@ class Session:
         self.app=app; self.store=store; self.upstream_key=upstream_key; self.p=p; self.send=send; self.vad_factory=vad_factory
         self.vad=None; self.pending=bytearray(); self.buffer=bytearray(); self.active=False; self.voiced=0; self.quiet=0; self.clock=0; self.start=0; self.item=None
         self.mcp_call_ids=set(); self.pending_client_calls=set(); self.mcp_authorize=lambda: True; self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
+        self.independent={}; self.cancel_reason='client_cancelled'; self.active_response_id=None; self.audio_items={}; self.parent=None; self.conversation_id=uid('conv')
         self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt']},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'speech_start_ms':p.get('speech_start_ms',160),'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
         if not p['llm']: self.config.pop('output_modalities'); self.config.pop('instructions'); self.config['audio'].pop('output')
     def trace(self, direction, kind, data=None):
@@ -396,51 +431,96 @@ class Session:
             if isinstance(obj,dict): ids[k]={f:obj[f] for f in ('id','type','status') if f in obj and isinstance(obj[f],str)}
         LOG.info('Realtime %s %s %s %s',self.config['id'],direction,kind,ids)
     async def event(self,kind,**data):
+        if self.parent is not None and kind in ('conversation.item.added','conversation.item.done'): return
         async with self.lock:
             await self.send({'type':kind,'event_id':uid('event'),**data})
             self.trace('TX',kind,data)
     async def error(self,message,event_id=None): await self.event('error',error={'type':'invalid_request_error','code':'invalid_request','message':str(message)[:300],'event_id':event_id})
     def validate_tools(self,cfg):
-        tools,choice=tool_settings({**cfg,'_profile_mcp':bool(self.p.get('mcp_servers') or self.p.get('builtin_tools'))})
+        tools,choice=tool_settings({**cfg,'_profile_mcp':bool(self.p.get('mcp_servers') or self.p.get('builtin_tools')) and not cfg.get('_disable_server_tools')})
         if self.p.get('mcp_servers') or any(isinstance(t,dict) and t.get('type')=='mcp' for t in cfg.get('tools',[])):
             realtime_tools.configured_servers(self.store,self.p,cfg)
         return tools,choice
     async def begin(self): await self.event('session.created',session=self.config)
-    async def _cancel_locked(self):
+    async def _cancel_locked(self,reason='client_cancelled'):
         task=self.task
         if task and not task.done():
             self.trace('STATE','cancel')
-            if not self.finishing: task.cancel()
+            if not self.finishing:
+                self.cancel_reason=reason; task.cancel()
             await asyncio.shield(asyncio.gather(task,return_exceptions=True))
         self.task=None
-    async def cancel(self):
-        async with self.transition: await self._cancel_locked()
+    async def cancel(self,reason='client_cancelled'):
+        async with self.transition: await self._cancel_locked(reason)
     async def start_response(self,cfg=None,turn=None,interrupt=True):
         while True:
             async with self.transition:
                 if self.closed or (turn is not None and turn!=self.turn): return
                 if turn is None and self.task and not self.task.done():
-                    self.trace('STATE','duplicate_response_create'); return
+                    raise ValueError('A response is already active in the default conversation')
                 if not interrupt and self.task and not self.task.done():
                     previous=self.task
                     self.trace('STATE','waiting_for_previous_response')
                 else:
-                    await self._cancel_locked()
+                    await self._cancel_locked('turn_detected' if turn is not None else 'client_cancelled')
                     if self.closed or (turn is not None and turn!=self.turn): return
+                    cfg=copy.deepcopy(cfg or self.config); self.cancel_reason='client_cancelled'; self.active_response_id=uid('resp'); cfg['_response_id']=self.active_response_id
                     self.task=asyncio.create_task(self.respond(cfg))
+                    await asyncio.sleep(0)
                     return
             await asyncio.shield(asyncio.gather(previous,return_exceptions=True))
+    async def start_independent(self,cfg):
+        # Separate mutable state; only transport, backend clients and authorization are shared.
+        if len(self.independent)>=4: raise ValueError('Too many independent responses')
+        child=copy.copy(self); child.parent=self; child.history=copy.deepcopy(cfg.pop('_input_history',self.history))
+        child.pending_client_calls=set(); child.mcp_call_ids=set(); child.audio_items={}; child.independent={}; child.finishing=False; child.task=None; child.cancel_reason='client_cancelled'
+        child.active_response_id=rid=cfg.get('_response_id') or uid('resp'); cfg['_response_id']=rid
+        async def run():
+            try: await child.respond(cfg)
+            finally: self.independent.pop(rid,None)
+        task=asyncio.create_task(run()); child.task=task; self.independent[rid]=child
+        task.add_done_callback(lambda _: self.independent.pop(rid,None))
+        await asyncio.sleep(0)
+    async def cancel_response(self,rid=None):
+        if rid is not None and rid in self.independent:
+            child=self.independent[rid]
+            if not child.finishing: child.task.cancel()
+            await asyncio.gather(child.task,return_exceptions=True); return
+        async with self.transition:
+            if rid is not None and rid!=self.active_response_id: raise ValueError('Unknown active response ID')
+            if not self.task or self.task.done(): raise ValueError('No active response to cancel')
+            await self._cancel_locked()
+    def response_messages(self,cfg):
+        if '_input_history' not in cfg: return chat_messages(self.history)
+        # Custom input replaces context, not the actual conversation. Include new tool rounds.
+        return chat_messages(cfg['_input_history']+[h for h in self.history if h['id'] not in cfg['_initial_ids'] and h['role'] in ('assistant','tool')])
+    def record_audio(self,iid,rid):
+        self.audio_items[iid]={'response_id':rid,'bytes':0,'truncated':False}
+    def retain_audio(self,iid,spoken):
+        if iid not in self.audio_items: return
+        a=self.audio_items[iid]
+        if not any(h['id']==iid for h in self.history):
+            # A tool-bearing message stores its text on the tool-call history entry.
+            linked=any(h.get('_audio_item_id')==iid for h in self.history)
+            omit=a['truncated'] or linked or not a['bytes'] or not spoken
+            self.history.append({'id':iid,'role':'assistant','content':None if omit else spoken,'_truncated_audio':omit})
     async def close(self):
         self.closed=True
         if self.asr_task and not self.asr_task.done():
             self.asr_task.cancel(); await asyncio.gather(self.asr_task,return_exceptions=True)
         await self.cancel()
+        children=list(self.independent.values())
+        for child in children:
+            child.closed=True; child.task.cancel()
+        await asyncio.gather(*(c.task for c in children),return_exceptions=True)
         self.trace('STATE','closed')
     async def handle(self,e):
         try:
             t=e['type']; self.trace('RX',t,e)
             if t=='session.update':
-                update=e['session']; new=copy.deepcopy(self.config); merge(new,update)
+                update=e['session']
+                if not isinstance(update,dict) or any(k.startswith('_') for k in update) or set(update)&{'conversation','input','metadata'}: raise ValueError('Invalid session parameters')
+                new=copy.deepcopy(self.config); merge(new,update)
                 if new['model']!=self.config['model'] or new['type']!=self.config['type']: raise ValueError('Model/session type cannot change')
                 for side in new['audio'].values():
                     if side.get('format')!={'type':'audio/pcm','rate':24000}: raise ValueError('Only 24 kHz mono PCM is supported')
@@ -458,15 +538,37 @@ class Session:
             elif t=='input_audio_buffer.append': await self.audio(base64.b64decode(e['audio'],validate=True))
             elif t=='input_audio_buffer.clear': self.buffer.clear(); self.pending.clear(); self.active=False; self.voiced=0; self.item=None; self.quiet=0; self.vad=None; await self.event('input_audio_buffer.cleared')
             elif t=='input_audio_buffer.commit': await self.commit(False)
-            elif t=='response.cancel': await self.cancel()
+            elif t=='response.cancel': await self.cancel_response(e.get('response_id'))
             elif t=='response.create':
                 if not self.p['llm']: raise ValueError('Transcription-only session')
-                if self.pending_client_calls: raise ValueError('Submit all pending function_call_output items before response.create')
-                overrides=e.get('response') or {}; cfg=copy.deepcopy(self.config); merge(cfg,overrides); self.validate_tools(cfg)
+                overrides=e.get('response')
+                if overrides is None: overrides={}
+                if not isinstance(overrides,dict) or any(k.startswith('_') for k in overrides): raise ValueError('Invalid response parameters')
+                cfg=copy.deepcopy(self.config); merge(cfg,overrides)
+                if overrides.get('tools')==[]: cfg['_disable_server_tools']=True
+                self.validate_tools(cfg)
                 if cfg.get('output_modalities') not in (['audio'],['text']): raise ValueError('Unsupported output_modalities')
-                if overrides.get('conversation','auto')!='auto' or 'input' in overrides: raise ValueError('Custom response input/conversation not supported')
-                if self.asr_task: await asyncio.shield(self.asr_task)
-                await self.start_response(cfg)
+                if not isinstance(cfg.get('instructions',''),str): raise ValueError('Invalid instructions')
+                if 'audio' in overrides:
+                    out=cfg['audio']['output']
+                    if out.get('format')!={'type':'audio/pcm','rate':24000}: raise ValueError('Only 24 kHz mono PCM is supported')
+                    if self.voice_locked and out['voice']!=self.config['audio']['output']['voice']: raise ValueError('Voice cannot change after audio output')
+                    voice_body(self.store,{'voice':out['voice']},self.p['tts'])
+                conversation=overrides.get('conversation','auto'); cfg['conversation']=conversation; cfg['_request_event_id']=e.get('event_id')
+                if conversation not in ('auto','none'): raise ValueError('Invalid response conversation')
+                metadata=overrides.get('metadata')
+                if metadata is not None and (not isinstance(metadata,dict) or len(metadata)>16 or any(not isinstance(k,str) or len(k)>64 or not isinstance(v,str) or len(v)>512 for k,v in metadata.items())): raise ValueError('Invalid response metadata')
+                if 'input' in overrides:
+                    cfg['_input_history']=response_input(overrides['input'],self.p,self.history)
+                    cfg['_initial_ids']={h['id'] for h in self.history}
+                if conversation=='none':
+                    await self.start_independent(cfg)
+                else:
+                    if self.pending_client_calls: raise ValueError('Submit all pending function_call_output items before response.create')
+                    if self.task and not self.task.done(): raise ValueError('A response is already active in the default conversation')
+                    if self.asr_task: await asyncio.shield(self.asr_task)
+                    if self.task and not self.task.done(): raise ValueError('A response is already active in the default conversation')
+                    await self.start_response(cfg)
             elif t=='conversation.item.create':
                 item=copy.deepcopy(e['item']); item['id']=item.get('id') or uid('item'); item['status']='completed'
                 if any(h['id']==item['id'] for h in self.history): raise ValueError('Duplicate item ID')
@@ -494,10 +596,19 @@ class Session:
                 else: self.history.insert(insertion,entry)
                 await self.event('conversation.item.added',item=item,previous_item_id=previous); await self.event('conversation.item.done',item=item)
             elif t=='conversation.item.truncate':
-                if any(h['id']==e['item_id'] and (h.get('_image_sizes') or h.get('_uploaded_audio')) for h in self.history): raise ValueError('Uploaded items must be deleted, not audio-truncated')
-                # Without word timing, discard the entire interrupted assistant turn rather than retain unplayed text.
-                self.history=[h for h in self.history if h['id']!=e['item_id']]; await self.event('conversation.item.truncated',item_id=e['item_id'],content_index=e['content_index'],audio_end_ms=e['audio_end_ms'])
+                iid=e['item_id']; end=e['audio_end_ms']; index=e['content_index']; info=self.audio_items.get(iid)
+                if not info or type(index) is not int or index!=0 or type(end) is not int or end<0 or end*48>info['bytes']: raise ValueError('Invalid assistant audio truncation')
+                if self.task and not self.task.done() and info['response_id']==self.active_response_id: await self.cancel()
+                info['bytes']=end*48; info['truncated']=True
+                # No word timestamps: remove transcript rather than invent a played text prefix.
+                for h in self.history:
+                    if h['id']==iid or h.get('_audio_item_id')==iid: h['content']=None; h['_truncated_audio']=True
+                await self.event('conversation.item.truncated',item_id=iid,content_index=index,audio_end_ms=end)
             elif t=='conversation.item.delete':
+                if not any(h['id']==e['item_id'] for h in self.history) and e['item_id'] not in self.audio_items: raise ValueError('Unknown conversation item ID')
+                info=self.audio_items.get(e['item_id'])
+                if info and self.task and not self.task.done() and info['response_id']==self.active_response_id: await self.cancel()
+                self.audio_items.pop(e['item_id'],None)
                 self.pending_client_calls.difference_update(c['id'] for h in self.history if h['id']==e['item_id'] for c in h.get('tool_calls',[]))
                 self.history=[h for h in self.history if h['id']!=e['item_id']]; await self.event('conversation.item.deleted',item_id=e['item_id'])
             else: raise ValueError('Unsupported event: '+str(t))
@@ -564,7 +675,7 @@ class Session:
             interrupt=td is not None and td.get('interrupt_response',True)
             self.trace('STATE','transcription_accepted',{'item_id':item,'transcript_chars':len(text),'interrupt':interrupt})
             if self.p['llm'] and interrupt:
-                await self.cancel()
+                await self.cancel('turn_detected')
                 self.pending_client_calls.clear()
             if auto and self.p['llm'] and not self.pending_client_calls:
                 await self.start_response(turn=turn,interrupt=interrupt)
@@ -581,33 +692,36 @@ class Session:
     async def respond(self,cfg=None):
         # Legacy path is intentionally unchanged for profiles without MCP.
         cfg=cfg or self.config
-        if not (self.p.get('mcp_servers') or self.p.get('builtin_tools')) or cfg.get('tool_choice')=='none':
+        if cfg.get('_disable_server_tools') or not (self.p.get('mcp_servers') or self.p.get('builtin_tools')) or cfg.get('tool_choice')=='none':
             return await self._respond_legacy(cfg)
         return await self._respond_tools(cfg)
 
     async def _respond_legacy(self,cfg=None):
         cfg=copy.deepcopy(cfg or self.config)
-        rid=uid('resp'); iid=uid('item'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; text=''; status='completed'
+        rid=cfg.get('_response_id') or uid('resp'); iid=uid('item'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; text=''; status='completed'; incomplete_reason=None
         part={'type':kind,**({'transcript':''} if mode=='audio' else {'text':''})}; item={'id':iid,'type':'message','role':'assistant','status':'in_progress','content':[part]}
-        resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode]}
+        resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode],'conversation_id':None if cfg.get('conversation')=='none' else self.conversation_id,'metadata':cfg.get('metadata'),'max_output_tokens':cfg.get('max_output_tokens','inf'),'audio':{'output':copy.deepcopy(cfg['audio']['output'])} if mode=='audio' else None,'usage':None}
         output=[]; call_stream=None; message_started=False; common={}; spoken=''; audio_done=False; transcript_done=False; text_done=False
         async def start_message():
             nonlocal message_started,common
             if message_started:return
-            message_started=True; common={'response_id':rid,'item_id':iid,'output_index':len(output),'content_index':0}; output.append(item)
+            message_started=True
+            if mode=='audio': self.record_audio(iid,rid)
+            common={'response_id':rid,'item_id':iid,'output_index':len(output),'content_index':0}; output.append(item)
             await self.event('response.output_item.added',response_id=rid,output_index=common['output_index'],item={**item,'content':[]})
             await self.event('response.content_part.added',**common,part=copy.deepcopy(part))
         try:
             await self.event('response.created',response=copy.deepcopy(resp))
-            url,mid,h=self.upstream(self.p['llm'],'POST /v1/chat/completions'); messages=chat_messages(self.history)
+            url,mid,h=self.upstream(self.p['llm'],'POST /v1/chat/completions'); messages=self.response_messages(cfg)
             if cfg.get('instructions'):messages.insert(0,{'role':'system','content':cfg['instructions']})
             body=llm_body(self.p,mid,messages); tools,choice=tool_settings(cfg)
+            if choice=='none': tools=[]
             if tools:body.update(tools=tools,tool_choice=choice)
             call_stream=ToolCallStream(self,rid,output,tools)
             if isinstance(cfg.get('max_output_tokens'),int): body['max_tokens']=cfg['max_output_tokens']
             queue=asyncio.Queue(maxsize=8)
             async def generate():
-                nonlocal text
+                nonlocal text,status,incomplete_reason
                 buf=''; stream_complete=False
                 async with self.app.state.client.stream('POST',url+'/chat/completions',headers=h,json=body,timeout=120) as r:
                     await check_upstream(r, 'LLM')
@@ -618,7 +732,10 @@ class Session:
                             stream_complete=True; break
                         choices=json.loads(value).get('choices',[])
                         if not choices:continue
-                        if choices[0].get('finish_reason')=='tool_calls': stream_complete=True
+                        if choices[0].get('finish_reason') is not None:
+                            stream_complete=True
+                            if choices[0]['finish_reason'] in ('length','content_filter'):
+                                status='incomplete'; incomplete_reason='max_output_tokens' if choices[0]['finish_reason']=='length' else 'content_filter'
                         d=choices[0].get('delta',{}); delta=d.get('content') or ''
                         if delta:
                             await start_message(); text+=delta
@@ -629,7 +746,8 @@ class Session:
                                 for sentence in sentences:
                                     await queue.put(sentence)
                         for tc in d.get('tool_calls') or []: await call_stream.feed(tc)
-                if call_stream.calls and not stream_complete: raise ValueError('Incomplete tool call stream')
+                if not stream_complete: raise ValueError('Incomplete LLM stream')
+                if status=='incomplete' and call_stream.calls: raise ValueError('Incomplete tool call stream')
                 await call_stream.seal()
                 if buf:await queue.put(buf)
                 await queue.put(None)
@@ -651,8 +769,10 @@ class Session:
                     if not sentence.strip():continue
                     u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':converted,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
                     r=await self.app.state.client.post(u+'/audio/speech',headers=k,json=body,timeout=120); await check_upstream(r, 'TTS'); raw=pcm24(r.content,self.p['tts_rate']); self.voice_locked=True
+                    if self.parent: self.parent.voice_locked=True
                     await self.event('response.output_audio_transcript.delta',**common,delta=sentence); spoken+=sentence
-                    for i in range(0,len(raw),4800):await self.event('response.output_audio.delta',**common,delta=base64.b64encode(raw[i:i+4800]).decode())
+                    for i in range(0,len(raw),4800):
+                        chunk=raw[i:i+4800]; await self.event('response.output_audio.delta',**common,delta=base64.b64encode(chunk).decode()); self.audio_items[iid]['bytes']+=len(chunk)
             async with asyncio.TaskGroup() as group:
                 group.create_task(generate()); group.create_task(preprocess()); group.create_task(synth())
             self.finishing=True
@@ -661,15 +781,17 @@ class Session:
                 else: await self.event('response.output_text.done',**common,text=text); text_done=True; part['text']=text
             if call_stream.calls:
                 records=list(call_stream.calls.values())
-                self.history.append({'id':records[0]['item']['id'],'role':'assistant','content':text or None,'tool_calls':[{'id':c['cid'],'type':'function','function':{'name':c['alias'],'arguments':c['item']['arguments']}} for c in records]})
+                self.history.append({'id':records[0]['item']['id'],'role':'assistant','content':text or None,'_audio_item_id':iid if mode=='audio' and message_started else None,'tool_calls':[{'id':c['cid'],'type':'function','function':{'name':c['alias'],'arguments':c['item']['arguments']}} for c in records]})
+                self.pending_client_calls.update(c['cid'] for c in records)
                 await call_stream.finish_all()
             elif message_started:self.history.append({'id':iid,'role':'assistant','content':text})
-        except asyncio.CancelledError: status='cancelled'; self.finishing=True
+        except asyncio.CancelledError: status='cancelled'; self.finishing=True; self.pending_client_calls.clear()
         except Exception as exc:
-            status='failed'; self.finishing=True; self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); await self.error('Response generation failed (LLM or TTS)')
+            status='failed'; self.finishing=True; self.pending_client_calls.clear(); self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); await self.error('Response generation failed (LLM or TTS)',cfg.get('_request_event_id'))
         finally:
             self.finishing=True
             if not self.closed:
+                if mode=='audio' and message_started and (status!='completed' or call_stream and call_stream.calls): self.retain_audio(iid,spoken if status=='completed' else '')
                 if message_started:
                     if mode=='audio':
                         part['transcript']=spoken
@@ -683,20 +805,22 @@ class Session:
                     obj['status']='completed' if status=='completed' else 'incomplete'
                     if obj is item:await self.event('response.content_part.done',**common,part=part)
                     await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj)
-                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':'client_cancelled'} if status=='cancelled' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':'Response generation failed'}}))
+                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':self.cancel_reason} if status=='cancelled' else {'type':'incomplete','reason':incomplete_reason} if status=='incomplete' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':'Response generation failed'}}))
                 await self.event('response.done',response=resp)
             self.finishing=False
 
     async def _respond_tools(self,cfg=None):
         cfg=copy.deepcopy(cfg or self.config)
-        rid=uid('resp'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; status='completed'
-        resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode]}
+        rid=cfg.get('_response_id') or uid('resp'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; status='completed'; incomplete_reason=None
+        resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode],'conversation_id':None if cfg.get('conversation')=='none' else self.conversation_id,'metadata':cfg.get('metadata'),'max_output_tokens':cfg.get('max_output_tokens','inf'),'audio':{'output':copy.deepcopy(cfg['audio']['output'])} if mode=='audio' else None,'usage':None}
         output=[]; finished=set(); mapping={}; total_calls=0; failed_calls=set(); tool_seconds=0.0
         call_stream=None; message_started=False; common={}; spoken=''; text=''; part={}; item=None; audio_done=False; transcript_done=False; text_done=False
         async def start_message():
             nonlocal message_started,common
             if message_started:return
-            message_started=True; common={'response_id':rid,'item_id':iid,'output_index':len(output),'content_index':0}; output.append(item)
+            message_started=True
+            if mode=='audio': self.record_audio(iid,rid)
+            common={'response_id':rid,'item_id':iid,'output_index':len(output),'content_index':0}; output.append(item)
             await self.event('response.output_item.added',response_id=rid,output_index=common['output_index'],item={**item,'content':[]})
             await self.event('response.content_part.added',**common,part=copy.deepcopy(part))
         async def finish_message(final_status):
@@ -719,18 +843,25 @@ class Session:
             tools,choice=self.validate_tools(cfg)
             if choice!='none' and (self.p.get('mcp_servers') or self.p.get('builtin_tools')):
                 mapping=await realtime_tools.discover(self,cfg,tools)
+            first_tools=tools
+            if isinstance(choice,dict) and choice.get('type')=='mcp':
+                selected={alias for alias,(server,name,_) in mapping.items() if server['id']==choice['server_label'] and (choice.get('name') is None or name==choice['name'])}
+                if not selected: raise ValueError('Selected MCP tool is unavailable or not permitted')
+                if choice.get('name') is not None: choice={'type':'function','function':{'name':next(iter(selected))}}
+                else:
+                    first_tools=[t for t in tools if t['function']['name'] in selected]; choice='required'
             if not tools and choice not in ('auto','none'): raise ValueError('No tools registered')
             for round_no in range(9):
-                iid=uid('item'); text=''; spoken=''; call_stream=ToolCallStream(self,rid,output,tools,mapping); message_started=False; common={}; audio_done=False; transcript_done=False; text_done=False
+                iid=uid('item'); text=''; spoken=''; call_stream=ToolCallStream(self,rid,output,first_tools if round_no==0 else tools,mapping); message_started=False; common={}; audio_done=False; transcript_done=False; text_done=False
                 part={'type':kind,**({'transcript':''} if mode=='audio' else {'text':''})}; item={'id':iid,'type':'message','role':'assistant','status':'in_progress','content':[part]}
-                messages=chat_messages(self.history)
+                messages=self.response_messages(cfg)
                 if cfg.get('instructions'):messages.insert(0,{'role':'system','content':cfg['instructions']})
                 body=llm_body(self.p,mid,messages)
-                if tools:body.update(tools=tools,tool_choice=choice if round_no==0 else 'auto')
+                if tools:body.update(tools=first_tools if round_no==0 else tools,tool_choice=choice if round_no==0 else 'auto')
                 if isinstance(cfg.get('max_output_tokens'),int): body['max_tokens']=cfg['max_output_tokens']
                 queue=asyncio.Queue(maxsize=8)
                 async def generate():
-                    nonlocal text
+                    nonlocal text,status,incomplete_reason
                     buf=''; stream_complete=False
                     async with self.app.state.client.stream('POST',url+'/chat/completions',headers=h,json=body,timeout=120) as r:
                         await check_upstream(r, 'LLM')
@@ -741,7 +872,10 @@ class Session:
                                 stream_complete=True; break
                             choices=json.loads(value).get('choices',[])
                             if not choices:continue
-                            if choices[0].get('finish_reason')=='tool_calls': stream_complete=True
+                            if choices[0].get('finish_reason') is not None:
+                                stream_complete=True
+                                if choices[0]['finish_reason'] in ('length','content_filter'):
+                                    status='incomplete'; incomplete_reason='max_output_tokens' if choices[0]['finish_reason']=='length' else 'content_filter'
                             d=choices[0].get('delta',{}); delta=d.get('content') or ''
                             if delta:
                                 await start_message(); text+=delta
@@ -752,7 +886,8 @@ class Session:
                                     for sentence in sentences:
                                         await queue.put(sentence)
                             for tc in d.get('tool_calls') or []: await call_stream.feed(tc)
-                    if call_stream.calls and not stream_complete: raise ValueError('Incomplete tool call stream')
+                    if not stream_complete: raise ValueError('Incomplete LLM stream')
+                    if status=='incomplete' and call_stream.calls: raise ValueError('Incomplete tool call stream')
                     await call_stream.seal()
                     if buf:await queue.put(buf)
                     await queue.put(None)
@@ -774,8 +909,10 @@ class Session:
                         if not sentence.strip():continue
                         u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':converted,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
                         r=await self.app.state.client.post(u+'/audio/speech',headers=k,json=body,timeout=120); await check_upstream(r, 'TTS'); raw=pcm24(r.content,self.p['tts_rate']); self.voice_locked=True
+                        if self.parent: self.parent.voice_locked=True
                         await self.event('response.output_audio_transcript.delta',**common,delta=sentence); spoken+=sentence
-                        for i in range(0,len(raw),4800):await self.event('response.output_audio.delta',**common,delta=base64.b64encode(raw[i:i+4800]).decode())
+                        for i in range(0,len(raw),4800):
+                            chunk=raw[i:i+4800]; await self.event('response.output_audio.delta',**common,delta=base64.b64encode(chunk).decode()); self.audio_items[iid]['bytes']+=len(chunk)
                 async with asyncio.TaskGroup() as group:
                     group.create_task(preprocess())
                     synthesis=group.create_task(synth())
@@ -791,14 +928,14 @@ class Session:
                         total_calls+=len(records)
                         if round_no>=8 or total_calls>16:raise ValueError('MCP tool execution limit exceeded')
                     history_id=records[0][1]['id']
-                    self.history.append({'id':history_id,'role':'assistant','content':text or None,'tool_calls':[{'id':call_id,'type':'function','function':{'name':alias,'arguments':obj['arguments']}} for _,obj,_,alias,call_id in records]})
+                    self.history.append({'id':history_id,'role':'assistant','content':text or None,'_audio_item_id':iid if mode=='audio' and message_started else None,'tool_calls':[{'id':call_id,'type':'function','function':{'name':alias,'arguments':obj['arguments']}} for _,obj,_,alias,call_id in records]})
                     self.mcp_call_ids.update(call_id for _,_,_,alias,call_id in records if alias in mapping)
                     self.pending_client_calls.update(call_id for _,_,_,alias,call_id in records if alias not in mapping)
                     await call_stream.finish_all()
                     # Audio synthesis continues while server-owned calls execute.
                     # Finish the audio item before starting the next LLM round.
                     for oi,obj,call,alias,call_id in records:
-                        ev={'item_id':obj['id'],'output_index':oi}
+                        ev={'response_id':rid,'item_id':obj['id'],'output_index':oi}
                         if alias in mapping:
                             await self.event('response.mcp_call.in_progress',**ev)
                             call['running']=True
@@ -829,15 +966,17 @@ class Session:
                             call['running']=False
                             await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj); finished.add(obj['id'])
                     await synthesis
+                    if mode=='audio' and message_started: self.retain_audio(iid,spoken)
                     if has_mcp: await finish_message('completed')
                     # Client-side functions remain client-owned. Wait for a new response.create.
                     if not has_mcp or any(alias not in mapping for _,_,_,alias,_ in records):break
         except asyncio.CancelledError: status='cancelled'; self.finishing=True; self.pending_client_calls.clear()
         except Exception as exc:
-            status='failed'; self.finishing=True; self.pending_client_calls.clear(); self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); await self.error('Response generation failed (LLM, TTS or tools)' if (self.p.get('mcp_servers') or self.p.get('builtin_tools')) else 'Response generation failed (LLM or TTS)')
+            status='failed'; self.finishing=True; self.pending_client_calls.clear(); self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); await self.error('Response generation failed (LLM, TTS or tools)' if (self.p.get('mcp_servers') or self.p.get('builtin_tools')) else 'Response generation failed (LLM or TTS)',cfg.get('_request_event_id'))
         finally:
             self.finishing=True
             if not self.closed:
+                if mode=='audio' and message_started and (status!='completed' or call_stream and call_stream.calls): self.retain_audio(iid,spoken if status=='completed' else '')
                 # Keep legacy output item ordering for the current round.
                 if message_started and iid not in finished:
                     if mode=='audio':
@@ -853,7 +992,7 @@ class Session:
                     obj['status']='completed' if status=='completed' else 'incomplete'
                     if obj is item:await self.event('response.content_part.done',**common,part=part)
                     await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj)
-                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':'client_cancelled'} if status=='cancelled' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':'Response generation failed'}}))
+                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':self.cancel_reason} if status=='cancelled' else {'type':'incomplete','reason':incomplete_reason} if status=='incomplete' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':'Response generation failed'}}))
                 await self.event('response.done',response=resp)
             self.finishing=False
 

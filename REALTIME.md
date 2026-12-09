@@ -178,7 +178,7 @@ Upstream HTTP errors are logged by stage and status code. For diagnosis only, se
 
 - WebSocket GA subset only; WebRTC, client secrets, SIP, semantic VAD and arbitrary `response.input` are not implemented.
 - STT runs after speech segments. LLM streaming overlaps sentence-level TTS, but the complete upstream audio response for each sentence is received before its chunks are sent. TTS is triggered by sentence-ending punctuation (`。．！？!?`), not commas, newlines, or a fixed character count. Any unfinished text is synthesized when LLM generation ends. True streaming PCM from the TTS backend is not implemented.
-- Cancellation stops gateway tasks; stopping upstream inference depends on the backend. `conversation.item.truncate` removes the entire item rather than reconstructing exactly the played portion.
+- Cancellation stops gateway tasks; stopping upstream inference depends on the backend. `conversation.item.truncate` validates the assistant audio item and emitted duration, retains its item ID and removes its transcript from the LLM context. Exact played audio reconstruction/retrieval is not implemented.
 - Official SDK text conversation, browser test conversation and Open WebUI voice calls have been reported working in the user's deployment. Mock tests cover basic connection, STT, LLM, TTS, voice mapping, authorization and function calling. Two pre-existing tests for old Irodori/Kokoro custom endpoints via Integration Keys remain failing in the dev6 baseline. This documentation update does not rerun the tests.
 - Actual sample rates, VAD models, response latency, concurrent-user capacity and security should be validated in each deployment before public exposure.
 
@@ -226,7 +226,7 @@ Replace `...` with actual base64-encoded JPEG bytes. PNG is also supported. The 
 
 Gateway-specific decoded-image defaults: 5 MiB per image, 32 images and 32 MiB total per session (configurable up to 10 MiB, 64 images and 64 MiB respectively). WebSocket/proxy frame limits also apply. No remote URL fetch, resizing, automatic eviction or disk persistence. Base64 and image signatures are checked; full image decoding is left to the upstream model. Image contents are not included in normal Gateway debug logs. An upstream error log enabled explicitly may still expose provider-echoed content. The backend must support image inputs and, for tool-enabled sessions, tools with image inputs. The browser Realtime test supports JPEG/PNG registration, deletion and a text question; microphone forwarding is paused during image registration, so speak after acknowledgment.
 
-This is a Realtime API subset, not full protocol emulation. Assistant audio history, direct function-call item creation and custom `response.create.input` remain unsupported. For live microphone audio use `input_audio_buffer.append` and `input_audio_buffer.commit` or server VAD. Unsupported item/content types now produce more specific errors. For explicit insertion use `previous_item_id` (message items only); avoid inserting within a tool-call/result sequence. For visual-triggered VAD, disable automatic response creation if necessary and send `response.create` only after the image acknowledgment and audio commit.
+This is a Realtime API subset, not full protocol emulation. Assistant audio history, direct function-call item creation through `conversation.item.create` remain unsupported. Custom `response.create.input` is supported as described below. For live microphone audio use `input_audio_buffer.append` and `input_audio_buffer.commit` or server VAD. Unsupported item/content types now produce more specific errors. For explicit insertion use `previous_item_id` (message items only); avoid inserting within a tool-call/result sequence. For visual-triggered VAD, disable automatic response creation if necessary and send `response.create` only after the image acknowledgment and audio commit.
 
 Reference: https://developers.openai.com/api/reference/resources/realtime/client-events
 
@@ -235,3 +235,35 @@ Reference: https://developers.openai.com/api/reference/resources/realtime/client
 Enable `audio_enabled` (default false) in the Realtime profile and select an audio-capable LLM. Send a user `conversation.item.create` with `input_audio` containing base64 raw 24 kHz mono signed PCM16 little-endian (no WAV header). Gateway validates and retains the audio as a lossless PCM WAV in Chat Completions `input_audio` format. Registration emits `conversation.item.added` and `conversation.item.done` without STT, LLM inference or playback interruption. No transcription event is emitted for registered audio. Send `response.create` or a subsequent spoken question after acknowledgment. The upstream must support `input_audio` with WAV and streaming, and tools if used; unsupported audio is not silently transcribed. Images, audio and text may be mixed. Delete items using `conversation.item.delete`.
 
 Each part must be at least 100 ms, with at most 120 seconds total per item and 32 MiB raw PCM per session (Gateway-specific limits). Audio is retained in session memory, not persisted. The browser decodes supported files to 24 kHz mono PCM16; source files are limited to 32 MiB. Codec support varies by browser. The file selector follows the profile permissions. Microphone input continues to use the existing STT path; TTS, Yomi filters and tool streaming remain unchanged. Audio playback/retrieval and full native Realtime audio processing are not implemented.
+
+## Proactive responses and independent inference
+
+The following standard Realtime client events can be used without a microphone turn. See [OpenAI Realtime client events](https://developers.openai.com/api/reference/resources/realtime/client-events) and [server events](https://developers.openai.com/api/reference/resources/realtime/server-events).
+
+```json
+{"type":"response.create","response":{"instructions":"Tell the user that the timer has expired.","output_modalities":["audio"],"tool_choice":"none"}}
+```
+
+The response uses the session's conversation by default (`conversation: "auto"`). Per-response `instructions`, `output_modalities`, `tools`, `tool_choice`, and `max_output_tokens` do not change session defaults. `tool_choice` supports `auto`, `none`, `required`, a named client function, or a registered MCP server/tool selection (`{"type":"mcp","server_label":"demo","name":"echo"}`). Explicit `tools: []` disables all tools for this response, including profile-provided server tools. Server tool access is still restricted to administrator-approved tools. Some upstream chat templates require a user message; supply a user item in `input` if a system-only prompt is rejected.
+
+```json
+{"type":"response.create","response":{"conversation":"none","output_modalities":["text"],"instructions":"Analyze the image. Do not address the user.","tool_choice":"none","metadata":{"purpose":"vision"},"input":[{"type":"item_reference","id":"existing_image_item"},{"type":"message","role":"user","content":[{"type":"input_text","text":"Is anything unusual?"}]}]}}
+```
+
+`input` replaces the response context; `[]` explicitly clears it. Omission uses the current default conversation context. Input accepts messages with text, image and direct audio (subject to the existing profile permissions and limits), references to existing default-conversation items, and explicit function-call/result pairs. Developer text is mapped to system text for compatibility with local Chat Completions templates. Input is not itself appended to the default conversation. An independent response (`conversation: "none"`) keeps all assistant outputs and server tool results private to that response. To continue an independent client-function call, submit its function-call item and corresponding `function_call_output` in the next `response.input` (along with the desired original context); do not submit the output into the default conversation. Independent responses can run concurrently with the default response; the Gateway caps active independent responses at four per session and `input` at 100 items. No additional inference is performed automatically by the Gateway; the client supplies the trigger.
+
+Use `response.created.response.id` and `response.done.response.id` to track responses and each delta's `response_id` to route streaming output. `metadata` is echoed in the response object, and `conversation_id` is null for independent responses. A second explicit default-conversation response while one is active returns an error rather than starting a second writer. The existing VAD behavior is preserved: a nonempty recognized turn may interrupt the default response, not independent inference. If automatic response creation is enabled, do not also issue `response.create` for the same turn. With automatic creation disabled, wait for the transcription/commit before issuing a response.
+
+```json
+{"type":"response.cancel","response_id":"resp_to_cancel"}
+```
+
+Omit `response_id` to cancel the default response. An inactive/unknown response produces an error without closing the connection. Wait for `response.done` with `status: "cancelled"` before starting replacement speech. A cancel stops Gateway LLM/TTS/yomi tasks and drains their completion events; upstream inference or tool side effects may continue depending on the backend. Independent responses may still emit their own events; clients must route by ID and stop/discard queued local playback. A new response can be created on the same connection after failure/cancellation.
+
+```json
+{"type":"conversation.item.truncate","item_id":"assistant_audio_item","content_index":0,"audio_end_ms":500}
+```
+
+The client must report its actual played duration. The Gateway rejects unknown/non-audio items, nonzero content indices and durations beyond the audio already sent. Truncation cancels the active default response if it owns that audio item, records the truncated duration and removes its transcript (including text associated with tool calls) from future LLM context. The item ID remains addressable. This local cascade does not retain assistant PCM or reconstruct the spoken prefix from word timestamps; it therefore cannot replay the retained portion or reproduce native audio-context semantics exactly. The client must clear its own audio playback buffer. Independent audio outputs are not conversation items and cannot be truncated through the default conversation.
+
+The ordinary microphone STT, sentence-wise TTS and yomi filtering paths remain in place. Concurrent independent inference may compete for compute on the same backend; no real-device latency guarantee is implied. Usage statistics are not synthesized. This is a subset of the official Realtime API, not a native speech-to-speech implementation.

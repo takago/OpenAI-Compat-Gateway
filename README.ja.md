@@ -233,3 +233,7 @@ API TestのTTS内の「ヨミ変換」で登録済みプロファイルを選び
 Realtimeプロファイルで画像入力を有効にすると，公式形式の `conversation.item.create` / `input_image` によるJPEG・PNG入力が利用できます．詳細は[Realtime仕様](REALTIME.ja.md#画像入力vision)を参照してください．
 
 Realtimeプロファイルで音声直接入力を有効にすると，録音済み音声を公式形式の `input_audio` で登録できます．STTを行わず音声対応LLMに転送します．テスト画面は画像とブラウザでデコード可能な音声ファイルに対応します．詳細は[Realtime仕様](REALTIME.ja.md#録音済み音声入力)を参照してください．
+
+### Realtimeの自発的応答と独立推論
+
+`response.create` によるマイク入力なしの発話，応答ごとの指示・出力形式・ツール選択，`conversation: "none"` とマルチモーダル `input` による独立推論，応答IDを指定したキャンセル，assistant音声のtruncateに対応します．使用例，同時実行制限，再生制御とローカル処理方式の相違点は[Realtime API仕様](REALTIME.ja.md#自発的な応答会話履歴から独立した推論)を参照してください．

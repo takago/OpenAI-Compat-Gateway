@@ -227,3 +227,7 @@ In API Test > TTS, select a registered profile for reading-only conversion or op
 Realtime profiles can optionally accept JPEG/PNG image messages via the standard `conversation.item.create` / `input_image` event. See [Realtime documentation](REALTIME.md#image-input-vision).
 
 Recorded audio can also be registered with standard Realtime `input_audio` messages when direct audio input is enabled in the Realtime profile. Audio is forwarded to an audio-capable LLM without STT; the test page accepts images and browser-decodable audio files. See [Realtime documentation](REALTIME.md#recorded-audio-input).
+
+### Realtime proactive responses
+
+`response.create` can generate speech without user microphone input. Per-response instructions, modalities and tool selection, isolated `conversation: "none"` inference with custom multimodal `input`, response-ID cancellation and assistant audio truncation are supported. See [Realtime API reference](REALTIME.md#proactive-responses-and-independent-inference) for examples, concurrency limits, playback responsibilities and local cascade limitations.

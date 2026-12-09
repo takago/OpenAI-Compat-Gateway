@@ -58,7 +58,7 @@ ASR専用は `?intent=transcription` で接続できます（許可済みASR専�
 
 - OpenAI Realtime GA の基本イベントのサブセットを実装．WebRTC・client_secrets・SIP・semantic VADは未実装．ツール呼び出しは基本対応．公式Python SDKによるテキスト対話，管理画面の音声対話，Open WebUIによる音声通話は利用者環境で確認済みです（全機能の結合試験は未実施）．
 - STTは発話終了後の認識，TTSは文単位のHTTPレスポンスを受信してから音声チャンクを配信します．LLMストリーミングと文単位のTTSを非同期に重ねます．文末記号（`。．！？!?`）で区切り，読点・改行・固定文字数では分割しません．LLM生成終了時に残ったテキストも合成します．TTSバックエンドからの真の逐次PCM受信は未対応です．
-- 応答中断はゲートウェイの処理タスクをキャンセルします．上流の推論停止はバックエンド次第です．音声の正確な再生済み部分の履歴復元は未対応で，truncateは対象の会話項目を取り除きます．
+- 応答中断はゲートウェイの処理タスクをキャンセルします．上流の推論停止はバックエンド次第です．truncateはassistant音声項目と送信済み音声長を検証し，項目IDを保持してLLMのコンテキストから発話テキストを除去します．再生済み音声の正確な復元・再取得は未対応です．
 - 音声のサンプリング周波数・ONNXモデル・実機応答遅延・複数ユーザ同時負荷は運用環境で確認が必要です．公開運用前にアクセス制限と負荷・セキュリティの検証を行ってください．
 - 模擬HTTPバックエンドを用いたWebSocket接続・ASR・LLMストリーム・TTS・音声ID変換・アクセス制御をテストしました．元のZIPの時点で失敗する2件（Irodori/Kokoroの旧統合キー独自APIテスト）は変更していません．
 
@@ -276,7 +276,7 @@ Realtimeプロファイルの画像入力を有効にし，画像対応のChat C
 
 Gateway独自の既定上限は，デコード後の画像1枚5MiB，32枚，総容量32MiBです（設定可能な最大値はそれぞれ10MiB，64枚，64MiB）．WebSocketやプロキシのメッセージサイズ制限も適用されます．画像URLの外部取得，自動縮小，自動削除，ディスクへの永続化は行いません．Base64と画像シグネチャを検証し，完全な画像デコードは上流側に委ねます．通常のデバッグログに画像本体を出力しません（上流エラー本文の明示的なログ有効化時は，上流が反映したデータに注意してください）．画像とツールを併用する場合はLLMと推論サーバ双方の対応が必要です．API TestのRealtime画面では画像登録・削除・テキスト質問を試せます．画像登録中はマイク送信を一時停止するので，登録完了後に発話してください．
 
-公式仕様の部分対応です．assistant音声履歴，直接のfunction_call登録，独自response入力は未対応です．マイク音声は従来の `input_audio_buffer.append` と `input_audio_buffer.commit` またはServer VADを利用してください．未対応項目のエラーを具体化しました．`previous_item_id` によるメッセージ挿入に対応しますが，ツール呼び出しと結果の間への挿入は避けてください．視覚連動VADで画像登録順序を確実にするには，必要に応じて自動応答を無効にし，画像の登録確認と音声コミット後に `response.create` を送信してください．
+公式仕様の部分対応です．assistant音声履歴，conversation.item.createによる直接のfunction_call登録は未対応です．response.create.inputによる個別コンテキストには対応しています．マイク音声は従来の `input_audio_buffer.append` と `input_audio_buffer.commit` またはServer VADを利用してください．未対応項目のエラーを具体化しました．`previous_item_id` によるメッセージ挿入に対応しますが，ツール呼び出しと結果の間への挿入は避けてください．視覚連動VADで画像登録順序を確実にするには，必要に応じて自動応答を無効にし，画像の登録確認と音声コミット後に `response.create` を送信してください．
 
 公式仕様：https://developers.openai.com/api/reference/resources/realtime/client-events
 
@@ -285,3 +285,35 @@ Gateway独自の既定上限は，デコード後の画像1枚5MiB，32枚，総
 Realtimeプロファイルの `audio_enabled`（既定はfalse）を有効にし，音声対応LLMを選択します．`conversation.item.create` のユーザメッセージの `input_audio.audio` に24kHz・モノラル・符号付きPCM16リトルエンディアンの生データをBase64化して格納します．WAVヘッダは含めません．Gatewayは検証後，音声を情報損失なくPCM WAVに格納し，Chat Completionsの `input_audio` 形式で会話履歴に保持します．登録時は `conversation.item.added` と `conversation.item.done` のみ通知し，STT・LLM推論・再生割り込みは行いません．文字起こし完了イベントも通知しません．登録完了後に質問や `response.create` を送信してください．接続先はWAVの `input_audio` とストリーミング，必要に応じてツール併用に対応する必要があります．非対応時に自動的に文字起こしへ切り替えることはありません．画像・テキストとの混在が可能です．削除は `conversation.item.delete` を使用します．
 
 音声1部分は100ms以上，1会話項目あたり合計120秒以下，セッションあたり生PCM合計32MiB以下です（Gateway独自制限）．音声はセッションメモリに保持し，永続保存しません．テスト画面ではブラウザでデコード可能な音声を24kHzモノラルPCM16に変換します．元ファイルの上限は32MiBです．選択可能なファイル形式はプロファイルの許可設定に従います．マイク入力は従来どおりSTTを経由し，TTS・ヨミフィルタ・ツールのストリーミング処理は変更しません．音声の再生・再取得および公式Realtimeモデルの完全な音声直接処理には未対応です．
+
+## 自発的な応答・会話履歴から独立した推論
+
+マイク入力なしで公式の `response.create` を使用できます．[公式クライアントイベント](https://developers.openai.com/api/reference/resources/realtime/client-events)，[公式サーバイベント](https://developers.openai.com/api/reference/resources/realtime/server-events)を参照してください．
+
+```json
+{"type":"response.create","response":{"instructions":"タイマーの終了をユーザに知らせてください．","output_modalities":["audio"],"tool_choice":"none"}}
+```
+
+既定の `conversation: "auto"` は通常の会話履歴を使用し，応答を追加します．`instructions`，`output_modalities`，`tools`，`tool_choice`，`max_output_tokens` は応答単位で設定でき，セッションの既定値は変化しません．`tool_choice` は `auto`，`none`，`required`，特定のクライアント関数，登録済みMCPサーバ・ツールの指定（`{"type":"mcp","server_label":"demo","name":"echo"}`）に対応します．明示的な `tools: []` はその応答でプロファイル由来のツールを含めて無効化します．サーバ側ツールの管理者による実行許可は従来どおりです．systemメッセージだけの入力を拒否するバックエンドでは，`input` にuserメッセージを指定してください．
+
+```json
+{"type":"response.create","response":{"conversation":"none","output_modalities":["text"],"instructions":"画像を分析してください．","tool_choice":"none","metadata":{"purpose":"vision"},"input":[{"type":"item_reference","id":"existing_image_item"},{"type":"message","role":"user","content":[{"type":"input_text","text":"何か異常はありますか？"}]}]}}
+```
+
+`input` は応答の入力コンテキストを置き換えます．`[]` は空のコンテキスト，省略時は通常の会話コンテキストを使用します．テキスト・画像・直接入力音声（従来のプロファイルの許可・容量制限に従う），通常会話の項目参照，明示的な関数呼び出しと結果を指定できます．developerメッセージは互換性のためsystemに変換します．`input` 自体は通常の会話に追加しません．`conversation: "none"` では応答とサーバ側ツール結果も通常会話に追加しません．独立推論のクライアント関数を継続するときは，元の必要なコンテキスト，関数呼び出し項目と `function_call_output` を次の `response.input` に明示してください．通常会話への関数結果登録は行わないでください．独立推論の同時実行数は1セッション4件，inputの項目数は100件を上限とします（Gateway独自制限）．自発的な発話のトリガーはクライアントが送信します．
+
+`response.created` と `response.done` の `response.id`，および各deltaの `response_id` を使用して応答を区別してください．`metadata` は応答に引き継がれ，独立推論の `conversation_id` はnullです．通常会話の応答中に別の明示的な通常応答を要求した場合はエラーとなります．VADによる空でない音声認識結果は従来どおり通常応答を中断できますが，独立推論は中断しません．自動応答が有効なとき，同じ発話に対して明示的なresponse.createを重複して送信しないでください．自動応答を無効にした場合は音声コミットと認識完了を確認してから要求します．
+
+```json
+{"type":"response.cancel","response_id":"resp_to_cancel"}
+```
+
+ID省略時は通常応答をキャンセルします．存在しない／終了した応答のキャンセルは接続を維持してエラーを返します．中断後は `response.done` の `status: "cancelled"` を確認し，新たな応答を要求できます．Gateway側のLLM・ヨミ・TTSタスクは終了処理まで待ちますが，バックエンド側の推論や外部ツールの副作用を必ず停止できるわけではありません．クライアント側の再生キューはクライアントで破棄し，各応答IDで音声を区別してください．
+
+```json
+{"type":"conversation.item.truncate","item_id":"assistant_audio_item","content_index":0,"audio_end_ms":500}
+```
+
+実際の再生済み時間をクライアントから指定します．未知の項目，音声以外の項目，0以外のcontent_index，送信済み時間を超える指定は拒否します．対象の通常応答が生成中ならキャンセルし，項目IDと切り詰めた音声長を保持して，ツール呼び出しに付随する文章も含めて発話テキストを以後のLLMコンテキストから除去します．単語単位の時刻情報やassistantのPCMそのものを保存していないため，再生済み音声の正確な復元・再取得やネイティブ音声コンテキストの完全再現はできません．独立推論の出力は通常会話項目ではないため，通常会話のtruncate対象外です．
+
+既存のマイクSTT，TTSヨミ，文単位の音声合成，Function Calling・MCPの経路は維持します．同じバックエンドで独立推論を並行実行すると計算資源の競合が起こり得ます．使用量の統計は生成しません．公式Realtime APIの部分対応であり，ネイティブ音声モデルと完全に同じ動作を保証するものではありません．
