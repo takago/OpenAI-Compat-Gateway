@@ -231,3 +231,6 @@ Recorded audio can also be registered with standard Realtime `input_audio` messa
 ### Realtime proactive responses
 
 `response.create` can generate speech without user microphone input. Per-response instructions, modalities and tool selection, isolated `conversation: "none"` inference with custom multimodal `input`, response-ID cancellation and assistant audio truncation are supported. See [Realtime API reference](REALTIME.md#proactive-responses-and-independent-inference) for examples, concurrency limits, playback responsibilities and local cascade limitations.
+
+
+User-free proactive requests include a backend-only user trigger for strict chat templates. Upstream LLM HTTP error details and message structure are logged and the error detail is returned through standard Realtime events. See the Realtime reference for privacy controls.

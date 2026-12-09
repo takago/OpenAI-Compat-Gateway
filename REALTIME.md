@@ -172,7 +172,9 @@ sudo journalctl -u openai-compat-gateway -f
 | AI interrupts itself | Browser AEC, headphones or AEC-enabled audio hardware |
 | Slow responses | Reasoning Effort, VAD silence duration and backend latency |
 
-Upstream HTTP errors are logged by stage and status code. For diagnosis only, set `REALTIME_LOG_UPSTREAM_ERRORS=1` to log up to the first 1000 characters of the upstream error body. Disable normally because error bodies may contain conversation data.
+For Realtime responses without a user message, the Gateway adds a nonempty synthetic user trigger only to the upstream Chat Completions request, preserving the leading system instructions and assistant/tool order. This avoids strict chat-template failures (for example, `No user query found in messages.`). The trigger is never written to conversation history or emitted as a conversation item. Requests with a user message are unchanged. `tool_choice: "none"` omits upstream tools and tool_choice, and bypasses server-owned tools.
+
+Upstream HTTP errors are logged by stage and status code. LLM error bodies are now logged by default (up to 4096 bytes read, 2000 characters displayed, with common credential and media patterns redacted), alongside the response ID and message structure (roles, text lengths, content-part types and tool configuration, not prompt bodies). DEBUG logging also emits request structure for successful LLM requests. Set `REALTIME_LOG_UPSTREAM_ERRORS=0` to suppress error-body logging, or `=1` to enable it for STT/TTS as well. Provider errors may contain conversation text or sensitive information despite best-effort redaction; protect logs. For LLM HTTP failures, the bounded redacted detail is also returned to the originating client through the standard `error` event and `response.done.response.status_details.error.message`; disabling body logging does not disable client error details. No new client event is required.
 
 ## Scope and limitations
 

@@ -19,11 +19,13 @@ async def test_proactive_and_custom_context():
         s=session(events,client); s.config['instructions']='original'
         await s.handle(create(instructions='timer expired',output_modalities=['text'],tool_choice='none'))
         await s.task
-        assert bodies[0]['messages']==[{'role':'system','content':'timer expired'}]
+        assert bodies[0]['messages'][0]=={'role':'system','content':'timer expired'}
+        assert bodies[0]['messages'][1]['role']=='user'
         assert s.config['instructions']=='original' and s.history[-1]['content']=='notice'
         await s.handle(create(conversation='auto',input=[],instructions='fresh'))
         await s.task
-        assert bodies[1]['messages']==[{'role':'system','content':'fresh'}]
+        assert bodies[1]['messages'][0]=={'role':'system','content':'fresh'}
+        assert bodies[1]['messages'][1]['role']=='user'
         assert len(s.history)==2
         await s.close()
 

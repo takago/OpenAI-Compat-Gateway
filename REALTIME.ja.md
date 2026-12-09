@@ -131,7 +131,9 @@ GatewayはMCPのツール名をサーバID付きのFunction Calling用名に変�
 
 RealtimeからLLMへ送信する際，セッションのinstructionsと会話履歴のsystemメッセージを出現順に結合し，単一の先頭systemメッセージに正規化します．user・assistant・toolの相対順序とセッション内の元の履歴は変更しません．途中で追加されたsystem指示の位置はLLMへの送信時に失われます．通常のChat Completionsの中継処理には適用しません．
 
-上流STT・LLM・TTSのHTTPエラーは処理名とステータスをログ出力します．詳細調査時のみサービス環境変数 `REALTIME_LOG_UPSTREAM_ERRORS=1` を設定すると，上流のエラー本文の先頭最大1000文字を追加出力します．エラー本文に会話内容等が含まれる可能性があるため，通常は無効にしてください．
+userメッセージが存在しないRealtime応答では，上流Chat Completionsへのリクエストにのみ空でない補助userメッセージを追加します．先頭のsystem指示と既存のassistant・toolの順序を維持し，厳格なチャットテンプレートでの `No user query found in messages.` 等のエラーを回避します．補助メッセージは会話履歴や会話項目イベントに追加しません．userメッセージがある通常のリクエストは変更しません．`tool_choice: "none"` の場合は上流へのtoolsとtool_choiceを省略し，サーバ側ツールも実行しません．
+
+上流STT・LLM・TTSのHTTPエラーは処理名とステータスをログ出力します．LLMのエラー本文は既定で出力し（最大4096バイトを読み込み，最大2000文字を表示），応答IDとmessagesの構成（role，文字数，コンテンツの種類，ツール設定）も記録します．プロンプト本文は構成ログに出力しません．DEBUGレベルでは成功時も構成を確認できます．`REALTIME_LOG_UPSTREAM_ERRORS=0` でエラー本文のログを無効化し，`=1` でSTT・TTSも有効化できます．一般的な認証情報やメディアデータは可能な範囲で伏せますが，上流エラーに会話内容等が含まれる可能性があるため，ログの管理に注意してください．LLMのHTTPエラー詳細は標準の `error` イベントと `response.done.response.status_details.error.message` にも返します．本文ログを無効化してもクライアントへのエラー詳細は返します．独自イベントは追加しません．
 
 
 ## Apache経由の接続

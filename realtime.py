@@ -35,30 +35,88 @@ def normalize_system_messages(messages):
 
 
 def llm_body(profile, model, messages):
-    body = {'model': model, 'messages': normalize_system_messages(messages), 'stream': True}
+    body = {'model': model, 'messages': ensure_user_message(normalize_system_messages(messages)), 'stream': True}
     effort = stored_effort(profile.get('reasoning_effort'))
     if effort != 'auto':
         body['reasoning_effort'] = effort
     return body
 
-async def check_upstream(response, stage):
-    if response.is_error:
-        # Do not log request bodies, headers or audio. Provider error text may
-        # echo user content, so only emit it on explicit diagnostic opt-in.
-        detail = ''
-        if os.getenv('REALTIME_LOG_UPSTREAM_ERRORS', '').lower() in ('1', 'true', 'yes'):
-            try:
-                raw = bytearray()
-                async for chunk in response.aiter_bytes(chunk_size=1024):
-                    raw.extend(chunk[:4096-len(raw)])
-                    if len(raw) >= 4096:
-                        break
-                detail = bytes(raw).decode('utf-8', errors='replace')[:1000]
-            except Exception:
-                detail = '[error body unavailable]'
-        LOG.warning('Realtime upstream %s HTTP %s%s', stage, response.status_code,
-                    ' detail='+repr(detail) if detail else '')
-    response.raise_for_status()
+def ensure_user_message(messages):
+    """Backend-only trigger for Realtime responses without a user turn."""
+    if any(m.get('role') == 'user' for m in messages):
+        return messages
+    result = list(messages)
+    # Preserve the leading system instructions and any assistant/tool pairs.
+    index = 1 if result and result[0].get('role') == 'system' else 0
+    trigger = {'role': 'user', 'content': 'Generate the requested response now, following the instructions. Do not imply that the user spoke or asked a question.'}
+    result.insert(index, trigger)
+    if len(result) > index + 1 and result[-1].get('role') == 'assistant' and not result[-1].get('tool_calls'):
+        result.append(dict(trigger))
+    return result
+
+
+def message_structure(body):
+    """Diagnostic metadata only: never log prompts or media payloads."""
+    result = []
+    for m in body.get('messages', []):
+        c = m.get('content')
+        item = {'role': m.get('role')}
+        if isinstance(c, str): item['text_chars'] = len(c)
+        elif isinstance(c, list): item['parts'] = [p.get('type') for p in c if isinstance(p, dict)]
+        if m.get('tool_calls'): item['tool_calls'] = len(m['tool_calls'])
+        result.append(item)
+    return {'messages': result, 'tools': len(body.get('tools', [])), 'tool_choice': body.get('tool_choice'), 'stream': body.get('stream')}
+
+
+def redact_upstream_detail(text):
+    # Bound and redact common credential/media representations. Provider errors
+    # may still contain excerpts of conversation text; operators can opt out.
+    text = re.sub(r'(?i)data:[^\s,]+;base64,[A-Za-z0-9+/=_-]+', '[media redacted]', text)
+    text = re.sub(r'(?i)bearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer [redacted]', text)
+    text = re.sub(r'(?i)sk-[A-Za-z0-9_-]{8,}', '[redacted]', text)
+    text = re.sub(r'[A-Za-z0-9+/=_-]{100,}', '[long value redacted]', text)
+    return text[:2000]
+
+
+async def check_upstream(response, stage, body=None, response_id=None):
+    if body is not None and LOG.isEnabledFor(logging.DEBUG):
+        LOG.debug('Realtime upstream request structure response_id=%s %s', response_id, message_structure(body))
+    if not response.is_error:
+        response.raise_for_status()
+        return
+    detail = ''
+    # Existing explicit opt-out is preserved. LLM error diagnostics are on by
+    # default; STT/TTS error bodies remain opt-in.
+    enabled = os.getenv('REALTIME_LOG_UPSTREAM_ERRORS', '1' if stage == 'LLM' else '0').lower() in ('1', 'true', 'yes')
+    if enabled or stage == 'LLM':
+        try:
+            raw = bytearray()
+            async for chunk in response.aiter_bytes(chunk_size=1024):
+                raw.extend(chunk[:4096-len(raw)])
+                if len(raw) >= 4096: break
+            detail = redact_upstream_detail(bytes(raw).decode('utf-8', errors='replace'))
+        except Exception:
+            detail = '[error body unavailable]'
+    LOG.warning('Realtime upstream %s HTTP %s response_id=%s%s', stage, response.status_code, response_id,
+                ' detail='+repr(detail) if enabled and detail else '')
+    if body is not None:
+        LOG.warning('Realtime upstream request structure response_id=%s %s', response_id, message_structure(body))
+    try:
+        response.raise_for_status()
+    except Exception as exc:
+        if stage == 'LLM':
+            exc.realtime_upstream_error = f'Upstream LLM HTTP {response.status_code}' + (': '+detail if detail else '')
+        raise
+
+
+def response_failure(exc, fallback):
+    # asyncio.TaskGroup wraps worker exceptions in ExceptionGroup.
+    detail = getattr(exc, 'realtime_upstream_error', None)
+    if detail: return detail
+    for child in getattr(exc, 'exceptions', ()):
+        result = response_failure(child, None)
+        if result: return result
+    return fallback
 
 
 def uid(prefix): return prefix+'_'+uuid.uuid4().hex
@@ -436,6 +494,8 @@ class Session:
             await self.send({'type':kind,'event_id':uid('event'),**data})
             self.trace('TX',kind,data)
     async def error(self,message,event_id=None): await self.event('error',error={'type':'invalid_request_error','code':'invalid_request','message':str(message)[:300],'event_id':event_id})
+    async def response_error(self,message,event_id=None):
+        await self.event('error',error={'type':'server_error','code':'server_error','message':str(message)[:2200],'event_id':event_id})
     def validate_tools(self,cfg):
         tools,choice=tool_settings({**cfg,'_profile_mcp':bool(self.p.get('mcp_servers') or self.p.get('builtin_tools')) and not cfg.get('_disable_server_tools')})
         if self.p.get('mcp_servers') or any(isinstance(t,dict) and t.get('type')=='mcp' for t in cfg.get('tools',[])):
@@ -698,7 +758,7 @@ class Session:
 
     async def _respond_legacy(self,cfg=None):
         cfg=copy.deepcopy(cfg or self.config)
-        rid=cfg.get('_response_id') or uid('resp'); iid=uid('item'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; text=''; status='completed'; incomplete_reason=None
+        rid=cfg.get('_response_id') or uid('resp'); iid=uid('item'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; text=''; status='completed'; incomplete_reason=None; failure_message='Response generation failed'
         part={'type':kind,**({'transcript':''} if mode=='audio' else {'text':''})}; item={'id':iid,'type':'message','role':'assistant','status':'in_progress','content':[part]}
         resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode],'conversation_id':None if cfg.get('conversation')=='none' else self.conversation_id,'metadata':cfg.get('metadata'),'max_output_tokens':cfg.get('max_output_tokens','inf'),'audio':{'output':copy.deepcopy(cfg['audio']['output'])} if mode=='audio' else None,'usage':None}
         output=[]; call_stream=None; message_started=False; common={}; spoken=''; audio_done=False; transcript_done=False; text_done=False
@@ -724,7 +784,7 @@ class Session:
                 nonlocal text,status,incomplete_reason
                 buf=''; stream_complete=False
                 async with self.app.state.client.stream('POST',url+'/chat/completions',headers=h,json=body,timeout=120) as r:
-                    await check_upstream(r, 'LLM')
+                    await check_upstream(r, 'LLM', body, rid)
                     async for line in r.aiter_lines():
                         if not line.startswith('data:'):continue
                         value=line[5:].strip()
@@ -787,7 +847,7 @@ class Session:
             elif message_started:self.history.append({'id':iid,'role':'assistant','content':text})
         except asyncio.CancelledError: status='cancelled'; self.finishing=True; self.pending_client_calls.clear()
         except Exception as exc:
-            status='failed'; self.finishing=True; self.pending_client_calls.clear(); self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); await self.error('Response generation failed (LLM or TTS)',cfg.get('_request_event_id'))
+            status='failed'; self.finishing=True; self.pending_client_calls.clear(); self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); failure_message=response_failure(exc,'Response generation failed (LLM or TTS)'); await self.response_error(failure_message,cfg.get('_request_event_id'))
         finally:
             self.finishing=True
             if not self.closed:
@@ -805,13 +865,13 @@ class Session:
                     obj['status']='completed' if status=='completed' else 'incomplete'
                     if obj is item:await self.event('response.content_part.done',**common,part=part)
                     await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj)
-                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':self.cancel_reason} if status=='cancelled' else {'type':'incomplete','reason':incomplete_reason} if status=='incomplete' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':'Response generation failed'}}))
+                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':self.cancel_reason} if status=='cancelled' else {'type':'incomplete','reason':incomplete_reason} if status=='incomplete' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':failure_message}}))
                 await self.event('response.done',response=resp)
             self.finishing=False
 
     async def _respond_tools(self,cfg=None):
         cfg=copy.deepcopy(cfg or self.config)
-        rid=cfg.get('_response_id') or uid('resp'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; status='completed'; incomplete_reason=None
+        rid=cfg.get('_response_id') or uid('resp'); mode=cfg['output_modalities'][0]; kind='output_audio' if mode=='audio' else 'output_text'; status='completed'; incomplete_reason=None; failure_message='Response generation failed'
         resp={'id':rid,'object':'realtime.response','status':'in_progress','status_details':None,'output':[],'output_modalities':[mode],'conversation_id':None if cfg.get('conversation')=='none' else self.conversation_id,'metadata':cfg.get('metadata'),'max_output_tokens':cfg.get('max_output_tokens','inf'),'audio':{'output':copy.deepcopy(cfg['audio']['output'])} if mode=='audio' else None,'usage':None}
         output=[]; finished=set(); mapping={}; total_calls=0; failed_calls=set(); tool_seconds=0.0
         call_stream=None; message_started=False; common={}; spoken=''; text=''; part={}; item=None; audio_done=False; transcript_done=False; text_done=False
@@ -864,7 +924,7 @@ class Session:
                     nonlocal text,status,incomplete_reason
                     buf=''; stream_complete=False
                     async with self.app.state.client.stream('POST',url+'/chat/completions',headers=h,json=body,timeout=120) as r:
-                        await check_upstream(r, 'LLM')
+                        await check_upstream(r, 'LLM', body, rid)
                         async for line in r.aiter_lines():
                             if not line.startswith('data:'):continue
                             value=line[5:].strip()
@@ -972,7 +1032,7 @@ class Session:
                     if not has_mcp or any(alias not in mapping for _,_,_,alias,_ in records):break
         except asyncio.CancelledError: status='cancelled'; self.finishing=True; self.pending_client_calls.clear()
         except Exception as exc:
-            status='failed'; self.finishing=True; self.pending_client_calls.clear(); self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); await self.error('Response generation failed (LLM, TTS or tools)' if (self.p.get('mcp_servers') or self.p.get('builtin_tools')) else 'Response generation failed (LLM or TTS)',cfg.get('_request_event_id'))
+            status='failed'; self.finishing=True; self.pending_client_calls.clear(); self.trace('STATE','response_failed',{'item':{'type':type(exc).__name__}}); failure_message=response_failure(exc,'Response generation failed (LLM, TTS or tools)'); await self.response_error(failure_message,cfg.get('_request_event_id'))
         finally:
             self.finishing=True
             if not self.closed:
@@ -992,7 +1052,7 @@ class Session:
                     obj['status']='completed' if status=='completed' else 'incomplete'
                     if obj is item:await self.event('response.content_part.done',**common,part=part)
                     await self.event('response.output_item.done',response_id=rid,output_index=oi,item=obj)
-                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':self.cancel_reason} if status=='cancelled' else {'type':'incomplete','reason':incomplete_reason} if status=='incomplete' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':'Response generation failed'}}))
+                resp.update(status=status,output=output,status_details=None if status=='completed' else ({'type':'cancelled','reason':self.cancel_reason} if status=='cancelled' else {'type':'incomplete','reason':incomplete_reason} if status=='incomplete' else {'type':'failed','error':{'type':'server_error','code':'server_error','message':failure_message}}))
                 await self.event('response.done',response=resp)
             self.finishing=False
 
