@@ -108,7 +108,7 @@ If the upstream requires authentication, configure its credential in backend set
 
 1. **Voices:** register public voice IDs as needed.
 2. **Tools → Built-in Tools:** configure and enable the desired tools. For web search, enter the SearXNG base URL (without `/search`) and ensure JSON output is enabled on SearXNG.
-3. **Tools → External MCP Servers:** register trusted MCP endpoints, discover their tools and explicitly allow execution.
+3. **Tools → External MCP Servers:** register trusted MCP endpoints, choose no authentication or enter an API key directly, discover their tools and explicitly allow execution. Credential changes do not require a restart; see [MCP credential backup](REALTIME.md#mcp-credential-backup).
 4. **Realtime:** configure STT, LLM, TTS and voice, then select the built-in tools and MCP servers to use. Use a function-calling-capable LLM.
 5. **API Test → Realtime:** verify the conversation and tool execution. External clients use an Integration Key permitting the Realtime model and WebSocket endpoint.
 
@@ -191,7 +191,7 @@ sudo journalctl -u openai-compat-gateway -f
 - **A Passthrough Key grants broad access to the assigned backend's `/v1/` API**, including mutating operations such as voice deletion or backend-specific administration APIs exposed under `/v1/`. The gateway does not selectively authorize individual passthrough endpoints. Give these keys only to trusted clients.
 - Passthrough Keys support HTTP APIs under `/v1/` only, not WebSockets. Integration Keys support the gateway’s `/v1/realtime` WebSocket endpoint.
 - Request bodies are limited to 256 MiB by default; responses support streaming.
-- Protect the admin dashboard with HTTPS and access restrictions. Upstream credentials are stored in SQLite without encryption at rest.
+- Protect the admin dashboard with HTTPS and access restrictions. Upstream and MCP credentials are stored in SQLite without encryption at rest and are included in database backups. Protect these files as secrets.
 - Automated tests use mock upstreams. Validate real Irodori/Kokoro interoperability separately.
 
 ## Acknowledgements

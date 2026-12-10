@@ -173,7 +173,7 @@ def validate_profile(store, kind, p):
     mcp_servers=p.get('mcp_servers',[])
     if not isinstance(mcp_servers,list) or any(not isinstance(x,str) for x in mcp_servers) or len(mcp_servers)>16 or len(set(mcp_servers))!=len(mcp_servers): raise HTTPException(400,'Invalid MCP server list')
     if mcp_servers and not p.get('llm'): raise HTTPException(400,'MCP requires an LLM')
-    if set(mcp_servers)-{s['id'] for s in mcp_client.servers(store)}: raise HTTPException(400,'Unknown MCP server')
+    if set(mcp_servers)-{s['id'] for s in mcp_client.public_servers(store)}: raise HTTPException(400,'Unknown MCP server')
     selected=p.get('builtin_tools',[])
     if not isinstance(selected,list) or any(not isinstance(x,str) or x not in builtin_tools.TOOLS for x in selected) or len(set(selected))!=len(selected): raise HTTPException(400,'Invalid built-in tool list')
     if selected and not p.get('llm'): raise HTTPException(400,'Tools require an LLM')

@@ -612,7 +612,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
     async def admin_state(request:Request):
         admin_guard(request)
         token=request.cookies.get("ocg_session","")
-        return {"csrf":session_csrf(session_secret,token),"endpoints":sorted(ENDPOINTS),"backends":[{k:v for k,v in b.items() if k not in {"api_key", "dedicated_key_hash"}} for b in store.backends()],"models":store.models(),"keys":store.keys(),"metrics":store.metrics(),"voices":profiles(store,"voice"),"realtime":profiles(store,"realtime"),"mcp_servers":mcp_client.servers(store),"builtin_tools":builtin_tools.catalog(store),"yomi_profiles":store.yomi_profiles()}
+        return {"csrf":session_csrf(session_secret,token),"endpoints":sorted(ENDPOINTS),"backends":[{k:v for k,v in b.items() if k not in {"api_key", "dedicated_key_hash"}} for b in store.backends()],"models":store.models(),"keys":store.keys(),"metrics":store.metrics(),"voices":profiles(store,"voice"),"realtime":profiles(store,"realtime"),"mcp_servers":mcp_client.public_servers(store),"builtin_tools":builtin_tools.catalog(store),"yomi_profiles":store.yomi_profiles()}
 
     @app.post("/admin/api/logout")
     async def logout(request:Request):
@@ -1032,10 +1032,9 @@ def create_app(config_path: str | None = None) -> FastAPI:
     @app.post("/admin/api/mcp-servers")
     async def save_mcp_server(request: Request):
         admin_guard(request,True)
-        try: server=mcp_client.validate_server(await request.json())
-        except (ValueError,TypeError): raise HTTPException(400,"Invalid MCP server settings")
-        with store.db() as db:
-            db.execute("INSERT INTO mcp_servers VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",(server['id'],json.dumps(server)))
+        try: mcp_client.save_server(store,await request.json())
+        except (ValueError,TypeError): raise HTTPException(400,"Invalid MCP server settings or missing API key")
+        except (OSError,ImportError): raise HTTPException(500,"MCP credential storage unavailable")
         return {"ok":True}
 
     @app.delete("/admin/api/mcp-servers/{name}")

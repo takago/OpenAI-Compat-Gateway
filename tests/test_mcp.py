@@ -186,7 +186,7 @@ def test_mcp_admin_api(tmp_path,monkeypatch):
     async def discover(s): calls.append(s);return [TOOL]
     monkeypatch.setattr(mcp_client,'list_tools',discover)
     with TestClient(app) as c:
-        server={'id':'demo','url':'http://local/mcp','enabled':True,'key_env':'MCP_TOKEN','allowed_tools':['echo']}
+        server={'id':'demo','url':'http://local/mcp','enabled':True,'auth_type':'api_key','api_key':'secret-demo-token','allowed_tools':['echo']}
         assert c.post('/admin/api/mcp-servers',json=server).status_code==401
         assert c.post('/admin/api/setup',json={'password':'test-long-password'}).status_code==200
         csrf=c.post('/admin/api/login',json={'password':'test-long-password'}).json()['csrf'];adm={'x-csrf-token':csrf}
@@ -195,7 +195,13 @@ def test_mcp_admin_api(tmp_path,monkeypatch):
         assert c.post('/admin/api/mcp-servers',json=server,headers=adm).status_code==200
         assert c.post('/admin/api/mcp-servers/demo/tools',headers=adm).json()=={'tools':[TOOL]}
         assert len(calls)==1
-        assert c.get('/admin/api/state').json()['mcp_servers'][0]['key_env']=='MCP_TOKEN'
+        state=c.get('/admin/api/state').json()['mcp_servers'][0]
+        assert state['auth_type']=='api_key' and state['has_api_key']
+        assert 'api_key' not in state and 'encrypted_key' not in state and 'secret-demo-token' not in json.dumps(state)
+        assert mcp_client.auth_headers(calls[0])=={'Authorization':'Bearer secret-demo-token'}
+        assert c.post('/admin/api/mcp-servers',json={**state,'allow_all':True},headers=adm).status_code==200
+        assert c.post('/admin/api/mcp-servers/demo/tools',headers=adm).status_code==200
+        assert mcp_client.auth_headers(calls[-1])=={'Authorization':'Bearer secret-demo-token'}
         for bid,ep in [('stt','audio_transcriptions'),('llm','chat'),('tts','audio_speech')]:
             assert c.post('/admin/api/backends',headers=adm,json={'id':bid,'url':'http://'+bid+'.local/v1','discover':False}).status_code==200
             assert c.post('/admin/api/models',headers=adm,json={'backend_id':bid,'upstream_id':bid,'public_id':bid,'published':True,'endpoints':[ep]}).status_code==200

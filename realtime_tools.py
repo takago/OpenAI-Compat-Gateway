@@ -1,6 +1,5 @@
 """Map registered MCP tools to upstream Chat Completions functions."""
 import copy
-import os
 import time
 import hashlib
 import json
@@ -43,8 +42,7 @@ async def cached_tools(session, server):
     for key, entry in list(cache.items()):
         if entry[0] <= now:
             del cache[key]
-    credential = os.getenv(server.get('key_env') or '', '')
-    fingerprint = hashlib.sha256((json.dumps(server, sort_keys=True) + '\0' + credential).encode()).digest()
+    fingerprint = hashlib.sha256(json.dumps(server, sort_keys=True).encode()).digest()
     key = server['id']
     entry = cache.get(key)
     if entry and entry[1] == fingerprint:

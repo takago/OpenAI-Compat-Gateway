@@ -1,7 +1,6 @@
 """Administrator-registered Streamable HTTP MCP servers (SDK v1)."""
 import asyncio
 import json
-import os
 import re
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
@@ -12,11 +11,39 @@ MAX_TOOLS = 128
 MAX_OUTPUT = 65536
 
 
-def servers(store):
+def _stored_servers(store):
     if store is None:
         return []
     with store.db() as db:
         return [json.loads(r[0]) for r in db.execute('SELECT data FROM mcp_servers ORDER BY id')]
+
+
+def _public(row):
+    # Explicit allowlist: credentials never reach admin state.
+    result = {k: row[k] for k in ('id','url','timeout','enabled','allow_all','allowed_tools')}
+    result.update(auth_type=row.get('auth_type', 'none'), auth_header=row.get('auth_header','Authorization'),
+                  auth_prefix=row.get('auth_prefix','Bearer'), has_api_key=bool(row.get('api_key')))
+    # Legacy authenticated servers must not silently connect without authentication.
+    if row.get('key_env'):
+        result.update(auth_type='api_key', has_api_key=False)
+    return result
+
+
+def public_servers(store):
+    return [_public(row) for row in _stored_servers(store)]
+
+
+def servers(store):
+    result = []
+    for row in _stored_servers(store):
+        server = _public(row)
+        if server['auth_type'] == 'api_key':
+            if row.get('api_key'):
+                server['api_key'] = row['api_key']
+            else:
+                server['_credential_unavailable'] = True
+        result.append(server)
+    return result
 
 
 def validate_server(p):
@@ -29,9 +56,22 @@ def validate_server(p):
     if u.scheme not in ('http', 'https') or not u.hostname or u.username or u.password or u.fragment or u.query:
         raise ValueError('MCP URL must be HTTP(S), without credentials, query or fragment')
     _ = u.port
-    env = p.get('key_env', '')
-    if not isinstance(env, str) or (env and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', env)):
-        raise ValueError('Invalid credential environment variable')
+    if p.get('key_env'):
+        raise ValueError('Environment variable credentials are no longer supported')
+    auth = p.get('auth_type', 'none')
+    if auth not in ('none', 'api_key'):
+        raise ValueError('Invalid authentication type')
+    header = p.get('auth_header', 'Authorization') if auth == 'api_key' else 'Authorization'
+    prefix = p.get('auth_prefix', 'Bearer') if auth == 'api_key' else 'Bearer'
+    if not isinstance(header,str) or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}", header) or header.lower() in {'host','content-length','transfer-encoding','connection','accept','content-type','mcp-session-id','mcp-protocol-version','proxy-authorization','cookie'}:
+        raise ValueError('Invalid credential header')
+    if not isinstance(prefix,str) or len(prefix)>128 or any(not 32<=ord(c)<=126 for c in prefix):
+        raise ValueError('Invalid credential prefix')
+    key = p.get('api_key', '')
+    if not isinstance(key,str) or len(key)>8192 or any(not 33<=ord(c)<=126 for c in key):
+        raise ValueError('Invalid API key')
+    if auth == 'none' and key:
+        raise ValueError('API key requires API key authentication')
     allowed = p.get('allowed_tools', [])
     if not isinstance(allowed, list) or len(allowed)>MAX_TOOLS or any(not isinstance(x,str) or not x or len(x)>256 for x in allowed):
         raise ValueError('Invalid allowed_tools')
@@ -41,7 +81,38 @@ def validate_server(p):
     for field in ('enabled','allow_all'):
         if field in p and not isinstance(p[field],bool):
             raise ValueError('Invalid '+field)
-    return dict(id=p['id'], url=url, key_env=env, timeout=timeout, enabled=p.get('enabled',False), allow_all=p.get('allow_all',False), allowed_tools=list(dict.fromkeys(allowed)))
+    return dict(id=p['id'], url=url, auth_type=auth, auth_header=header, auth_prefix=prefix.strip(), timeout=timeout, enabled=p.get('enabled',False), allow_all=p.get('allow_all',False), allowed_tools=list(dict.fromkeys(allowed)))
+
+
+def save_server(store, payload):
+    server = validate_server(payload)
+    with store.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT data FROM mcp_servers WHERE id=?',(server['id'],)).fetchone()
+        old = json.loads(row[0]) if row else {}
+        if server['auth_type'] == 'api_key':
+            key = payload.get('api_key','')
+            if key:
+                server['api_key'] = key
+            elif old.get('api_key') and old.get('url') == server['url']:
+                # Blank on edit retains the existing key, without returning it to the client.
+                server['api_key'] = old['api_key']
+            else:
+                raise ValueError('API key required (also when changing the endpoint URL)')
+        db.execute('INSERT INTO mcp_servers VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',(server['id'],json.dumps(server)))
+    return _public(server)
+
+
+def auth_headers(server):
+    if server.get('key_env'):
+        raise ValueError('Legacy MCP credentials must be reconfigured')
+    if server.get('auth_type','none') == 'none':
+        return {}
+    secret = server.get('api_key')
+    if not secret or server.get('_credential_unavailable'):
+        raise ValueError('MCP credential is not configured')
+    prefix = server.get('auth_prefix','Bearer')
+    return {server.get('auth_header','Authorization'): (prefix+' ' if prefix else '')+secret}
 
 
 def permits(server, name):
@@ -59,12 +130,7 @@ async def connect(server):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
     from datetime import timedelta
-    headers = {}
-    if server['key_env']:
-        secret = os.getenv(server['key_env'])
-        if not secret:
-            raise ValueError('MCP credential is not configured')
-        headers['Authorization'] = 'Bearer '+secret
+    headers = auth_headers(server)
     timeout = timedelta(seconds=server['timeout'])
     async with streamablehttp_client(server['url'], headers=headers, timeout=timeout, sse_read_timeout=timeout, httpx_client_factory=make_http_client) as (read, write, _):
         async with ClientSession(read, write) as session:

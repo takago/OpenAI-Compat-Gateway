@@ -108,7 +108,7 @@ sudo systemctl reload apache2
 
 1. **Voices**：必要に応じて公開音声IDを登録します．
 2. **Tools → Built-in Tools**：利用する内蔵ツールを設定・有効化します．Web検索にはSearXNGのベースURL（`/search` は付けない）を登録し，JSON出力を有効にしたSearXNGを使用します．
-3. **Tools → External MCP Servers**：必要な外部MCPサーバを登録し，ツール一覧を取得して実行を許可します．
+3. **Tools → External MCP Servers**：必要な外部MCPサーバを登録し，認証なしまたはAPIキー直接入力を選択して，ツール一覧を取得し実行を許可します．認証情報の変更に再起動は不要です．[MCP認証情報のバックアップ](REALTIME.ja.md#mcp認証情報のバックアップ)も参照してください．
 4. **Realtime**：STT・LLM・TTS・音声を設定し，利用する内蔵ツールとMCPサーバを選択します．LLMはFunction Calling対応モデルを使用します．
 5. **API Test → Realtime**：管理者用テスト対話で動作を確認します．外部クライアントではRealtimeモデルとWebSocket利用を許可した統合キーを使用します．
 
@@ -191,7 +191,7 @@ sudo journalctl -u openai-compat-gateway -f
 - **パススルーキーは指定バックエンドの `/v1/` 以下に広くアクセスできます．** Voiceの削除や，`/v1/` 以下に用意されたバックエンド固有の管理APIなども対象となり得ます．ゲートウェイはパススルー先の個別APIごとの許可・拒否を設定しないため，信頼できるクライアントにのみ渡してください．
 - パススルーキーによる転送対象は `/v1/` 以下のHTTP APIです．WebSocketは対象外です．統合キーではゲートウェイの `/v1/realtime` を利用できます．
 - リクエスト本文は既定で最大256 MiBです．転送前にサイズを確認し，レスポンスはストリーミング処理します．
-- 管理画面の外部公開時はHTTPSとアクセス制限を利用してください．上流の認証情報はSQLiteへ保存されますが，保存時の暗号化は行いません．
+- 管理画面の外部公開時はHTTPSとアクセス制限を利用してください．上流およびMCPの認証情報はSQLiteへ平文で保存され，DBバックアップにも含まれます．これらのファイルは厳重に保管してください．
 - 自動テストはモック環境で実行されています．Irodori・Kokoroの実サーバとの動作確認は別途必要です．
 
 ## 謝辞
@@ -216,7 +216,7 @@ MIT License．Copyright (c) 2026 TAKAGO LAB．
 - `web_search`：SearXNGのベースURL（例 http://searxng.local:8080）を登録し，JSON検索を使用．query，language，categories（カンマ区切り），time_range，max_resultsを指定可能．検索語は外部検索エンジンに送られます．
 - `web_fetch`：urlを指定．TrafilaturaによるHTML本文抽出，またはプレーンテキスト取得．公開HTTP(S)の標準ポートのみ，内部IP・リダイレクト先の検査，DNS解決済みIPへの固定接続，最大5 MiB，最大12,000文字．圧縮レスポンス，PDF，JavaScript実行は非対応．
 
-各ツールの「テスト」で保存済み設定を用いた単体実行が可能です（管理者のみ，無効設定でも試験可能）．SearXNG設定を保存してからテストしてください．Web本文抽出用のTrafilaturaは標準で導入されます．外部MCP登録は以前のまま使用できます．
+各ツールの「テスト」で保存済み設定を用いた単体実行が可能です（管理者のみ，無効設定でも試験可能）．SearXNG設定を保存してからテストしてください．Web本文抽出用のTrafilaturaは標準で導入されます．外部MCPサーバの認証情報も管理画面から設定できます．
 
 ### HTTPSと独自CA証明書
 
