@@ -288,3 +288,14 @@ The ordinary microphone STT, sentence-wise TTS and yomi filtering paths remain i
 ### MCP credential backup
 
 MCP API keys are stored in plaintext in SQLite and included in database backups. Protect both the database and backups as credentials. The standard service uses a dedicated service account, database mode 0600, state directory mode 0700 and UMask=0077. No separate key file is required. Restore the SQLite backup using the existing restore procedure.
+
+### TTS Yomi emoji control
+
+The TTS Yomi profile assigned to the API key can enable emoji filtering and automatic expression annotation. Only sentence-level synthesis input is changed, not conversation history or original response transcripts. On timeout, the original text is filtered according to the removal setting. Empty filtered segments skip synthesis. No custom events are added.
+
+
+### Irodori-TTS v5 expression format
+
+The Yomi profile also supports `expression_format: "tags"` (v5), `"emoji"` (legacy), and `"none"`. v5 annotations are applied to the existing synthesis segment only; scoped tags must close within that segment. No additional Realtime events or model calls are introduced.
+
+For v4/v4.1 expression mode, `emoji_source: "irodori"` automatically selects the built-in 39 emoji definitions; Legacy custom definitions are ignored in favor of the built-in list. No Realtime event changes are required.

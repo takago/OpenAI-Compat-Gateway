@@ -456,6 +456,8 @@ def create_app(config_path: str | None = None) -> FastAPI:
                         original = data[field]
                         changed = await yomi_filter.convert(original,cfg,app.state.client,resolve_yomi)
                         if changed != original:
+                            if not changed.strip() and cfg.get("emoji_remove"):
+                                raise HTTPException(400,"No speech text remains after emoji filtering")
                             data[field]=changed
                             body=json.dumps(data,ensure_ascii=False).encode()
                 except (ValueError,UnicodeError): pass
@@ -465,8 +467,20 @@ def create_app(config_path: str | None = None) -> FastAPI:
                 if part:
                     changed = await yomi_filter.convert(part[0],cfg,app.state.client,resolve_yomi)
                     # Never allow generated content to introduce MIME delimiters.
-                    if changed != part[0] and '\r' not in changed and '\n' not in changed:
-                        body=body[:part[1]]+changed.encode('utf-8')+body[part[2]:]
+                    if changed != part[0]:
+                        if not changed.strip() and cfg.get('emoji_remove'):
+                            raise HTTPException(400,"No speech text remains after emoji filtering")
+                        if '\r' not in changed and '\n' not in changed:
+                            body=body[:part[1]]+changed.encode('utf-8')+body[part[2]:]
+                        elif cfg.get('emoji_remove'):
+                            # Preserve multiline originals without forwarding filtered-out emojis.
+                            candidate=body[:part[1]]+changed.encode('utf-8')+body[part[2]:]
+                            try: verified=_multipart_model(content_type,candidate,field)
+                            except HTTPException: verified=None
+                            if verified and verified[0]==changed and verified[1]==part[1] and verified[2]==part[1]+len(changed.encode('utf-8')):
+                                body=candidate
+                            else:
+                                raise HTTPException(400,"Unsafe filtered multipart speech text")
         headers={k:v for k,v in request.headers.items() if k.lower() not in HOP | {"authorization","x-api-key","cookie","accept-encoding","x-csrf-token"}}
         if upstream_key(backend):
             headers["authorization"]="Bearer "+upstream_key(backend)
@@ -876,7 +890,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
             if not isinstance(description,str) or len(description)>1000: raise ValueError('Invalid description')
             profile_data={**yomi_filter.profile_config(cfg),'description':description}
         except (ValueError,TypeError,AttributeError) as exc: raise HTTPException(400,str(exc)) from exc
-        if cfg['mode']!='rule':
+        if yomi_filter.needs_llm(cfg):
             from realtime import model_for
             model_for(store,cfg['model'],'POST /v1/chat/completions')
         with store.db() as db:
@@ -946,7 +960,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
             elif 'yomi' in data:
                 try:
                     cfg = yomi_filter.validate(data['yomi'])
-                    if cfg['enabled'] and cfg['mode']!='rule':
+                    if cfg['enabled'] and yomi_filter.needs_llm(cfg):
                         from realtime import model_for
                         model_for(store,cfg['model'],'POST /v1/chat/completions')
                 except (ValueError,TypeError) as exc:

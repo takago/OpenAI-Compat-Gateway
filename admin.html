@@ -154,6 +154,19 @@ section{margin:0;padding:0}.tab-panel{margin:10px 0 0}
 (function(){
 'use strict';
 const translations = {
+  "絵文字・音声表現制御": "Emoji and speech expression",
+  "読み方補正を行う": "Correct readings",
+  "許可リスト以外の絵文字を除去する": "Remove emoji outside the allowlist",
+  "音声表現を自動付与する": "Automatically add expression emoji",
+  "感情表現の強さ": "Expression intensity",
+  "控えめ": "Subtle", "標準": "Normal", "豊か": "Expressive",
+  "許可する絵文字と意味（1行に 絵文字 意味）": "Allowed emoji and meanings (one emoji and meaning per line)",
+  "IrodoriTTSの既定リストを設定": "Restore IrodoriTTS preset",
+  "絵文字定義": "Emoji definitions",
+  "Irodori対応39種類（自動）": "Irodori supported 39 emoji (automatic)",
+  "カスタム": "Custom",
+  "既定の39種類を自動使用します．入力は不要です．": "The built-in 39 emoji are used automatically. No input needed.",
+  "自動付与はヨミLLMを使用します．v5は英語のタグを付与します．除去が有効ならv5／なしでは全絵文字を除去します．タイムアウト時も除去を実行します．": "Automatic annotation uses the Yomi LLM. Allowlist filtering still runs on timeout when enabled.",
   "Realtimeプロファイル編集": "Edit Realtime profile",
   "Realtimeプロファイル追加": "Add Realtime profile",
   "基本設定": "Basic settings",
@@ -679,10 +692,19 @@ function yomiProfileEditor(cfg={},copy=false){
  const model=add('model','ヨミLLM',[['','選択してください'],...models],'');
  const effort=add('reasoning_effort','Reasoning Effort',['auto','none','low','medium','high'].map(v=>[v,v]),'none');const tm=add('timeout','タイムアウト（秒）',null,2);tm.min='0.1';tm.max='120';tm.step='0.1';
  for(const [n,label,def] of [['prompt','システムプロンプト','音声合成用の読みを補正してください．意味・内容・語順・句読点を維持し，誤読しそうな部分だけ修正してください．文章全体をひらがなに変換してはいけません．曜日の略記は曜日名に展開してください．修正不要なら原文をそのまま出力してください．変換後の文章だけを出力し，説明や引用符は付けないでください．'],['dictionary','ユーザ辞書（1行に 表記=読み）','']]){const l=node('label',label),x=node('textarea');x.value=cfg[n]??def;x.rows=4;l.append(x);d.append(l);fields[n]=x}
- const update=()=>{for(const x of [model,effort,tm,fields.prompt])x.parentElement.classList.toggle('hidden',mode.value==='rule');fields.dictionary.parentElement.classList.toggle('hidden',mode.value==='llm')};mode.onchange=update;update();
- const actions=node('div');actions.className='editor-actions';actions.append(actionButton('キャンセル',()=>d.remove()),actionButton('保存',async()=>{const data=Object.fromEntries(Object.entries(fields).map(([n,x])=>[n,x.type==='number'?Number(x.value):x.value]));const editing=cfg.id&&!copy;const r=await act(()=>api('yomi/profiles'+(editing?'/'+encodeURIComponent(cfg.id):''),editing?'PUT':'POST',data));if(r)d.remove()},'primary'));d.append(actions);name.focus();
+ const emojiTitle=node('h3','絵文字・音声表現制御');d.append(emojiTitle);
+ function flag(n,label,def){const l=node('label'),x=node('input');x.type='checkbox';x.checked=cfg[n]??def;l.append(x,node('span',label));d.append(l);fields[n]=x;return x}
+ const reading=flag('reading_enabled','読み方補正を行う',true);
+ const format=add('expression_format','音声表現方式',[['none','なし（通常TTS）'],['emoji','Irodori v4 / v4.1（絵文字）'],['tags','Irodori v5（タグ）']],'emoji');
+ const remove=flag('emoji_remove','許可リスト以外の絵文字を除去する',false);
+ const auto=flag('emoji_auto','音声表現を自動付与する',false);
+ const intensity=add('emoji_intensity','感情表現の強さ',[['low','控えめ'],['normal','標準'],['high','豊か']],'normal');
+ const presetHint=node('p','既定の39種類を自動使用します．入力は不要です．');d.append(presetHint);
+ const hint=node('p','自動付与はヨミLLMを使用します．v5は英語のタグを付与します．除去が有効ならv5／なしでは全絵文字を除去します．タイムアウト時も除去を実行します．');d.append(hint);
+ const update=()=>{const active=auto.checked&&format.value!=='none';const llm=(reading.checked&&mode.value!=='rule')||active;auto.parentElement.classList.toggle('hidden',format.value==='none');remove.parentElement.querySelector('span').textContent=format.value==='emoji'?'許可リスト以外の絵文字を除去する':'すべての絵文字を除去する';for(const x of [model,effort,tm])x.parentElement.classList.toggle('hidden',!llm);fields.prompt.parentElement.classList.toggle('hidden',!reading.checked||mode.value==='rule');fields.dictionary.parentElement.classList.toggle('hidden',!reading.checked||mode.value==='llm');intensity.parentElement.classList.toggle('hidden',!active);const emojiActive=format.value==='emoji'&&(active||remove.checked);presetHint.classList.toggle('hidden',!emojiActive)};for(const x of [mode,reading,auto,remove,format])x.onchange=update;update();
+ const actions=node('div');actions.className='editor-actions';actions.append(actionButton('キャンセル',()=>d.remove()),actionButton('保存',async()=>{const data=Object.fromEntries(Object.entries(fields).map(([n,x])=>[n,x.type==='checkbox'?x.checked:x.type==='number'?Number(x.value):x.value]));const editing=cfg.id&&!copy;const r=await act(()=>api('yomi/profiles'+(editing?'/'+encodeURIComponent(cfg.id):''),editing?'PUT':'POST',data));if(r)d.remove()},'primary'));d.append(actions);name.focus();
 }
-function renderYomi(){const body=makeTable(E('yomi-list'),['名前','説明','方式','ヨミLLM','Reasoning Effort','タイムアウト（秒）','利用キー数','操作']);for(const p of state.yomi_profiles||[]){const tr=node('tr');const count=state.keys.filter(k=>k.yomi_profile_id===p.id).length;for(const v of [p.name,p.description||'—',p.mode,p.mode==='rule'?'—':p.model,p.mode==='rule'?'—':p.reasoning_effort,p.mode==='rule'?'—':String(p.timeout),String(count)])appendCell(tr,v);appendActions(tr,[['編集',()=>yomiProfileEditor(p)],['複製',()=>yomiProfileEditor(p,true)],['削除',()=>{if(count){say('利用中のヨミフィルタは削除できません．');return}if(confirm(p.name+' を削除しますか？'))act(()=>api('yomi/profiles/'+encodeURIComponent(p.id),'DELETE'))},'danger']]);body.append(tr);}}
+function renderYomi(){const body=makeTable(E('yomi-list'),['名前','説明','方式','ヨミLLM','Reasoning Effort','タイムアウト（秒）','利用キー数','操作']);for(const p of state.yomi_profiles||[]){const tr=node('tr');const count=state.keys.filter(k=>k.yomi_profile_id===p.id).length;for(const v of [p.name,p.description||'—',p.mode,((p.reading_enabled!==false&&p.mode!=='rule')||(p.emoji_auto&&p.expression_format!=='none'))?p.model:'—',((p.reading_enabled!==false&&p.mode!=='rule')||(p.emoji_auto&&p.expression_format!=='none'))?p.reasoning_effort:'—',((p.reading_enabled!==false&&p.mode!=='rule')||(p.emoji_auto&&p.expression_format!=='none'))?String(p.timeout):'—',String(count)])appendCell(tr,v);appendActions(tr,[['編集',()=>yomiProfileEditor(p)],['複製',()=>yomiProfileEditor(p,true)],['削除',()=>{if(count){say('利用中のヨミフィルタは削除できません．');return}if(confirm(p.name+' を削除しますか？'))act(()=>api('yomi/profiles/'+encodeURIComponent(p.id),'DELETE'))},'danger']]);body.append(tr);}}
 E('yomi-add').onclick=()=>yomiProfileEditor();
 function keyEditSection(parent,title){const d=node('div');d.className='key-edit-section';const h=node('div',title);h.className='key-edit-heading';d.append(h);parent.append(d);return d}
 function keyEditLine(parent){const d=node('div');d.className='key-edit-line';parent.append(d);return d}

@@ -222,11 +222,18 @@ Register reusable reading-filter profiles in the TTS Yomi tab. Choose rules, LLM
 
 Assign a profile in API Keys. Standard keys independently enable speech and Realtime; passthrough keys specify an exact POST path and a top-level JSON or multipart text field. Uploaded file bytes are preserved. Ambiguous multipart fields and multiline replacements are passed through unchanged. Existing per-key configurations are migrated automatically. Assigned profiles cannot be deleted. Edits apply to subsequent HTTP requests; reconnect Realtime sessions.
 
-In API Test > TTS, select a registered profile for reading-only conversion or optional preprocessing before Speech synthesis. The reading-only report includes output, elapsed time, first reasoning/content data times, character counts and fallback status. Tests use administrator authentication and do not change saved settings.
+In API Test > TTS, select a registered profile for reading-only conversion or optional preprocessing before Speech synthesis. The reading-only report includes output, elapsed time, first reasoning/content data times, character counts and fallback status. The unified TTS screen provides reading-only conversion, conversion plus synthesis, and synthesis from the editable conversion result without rerunning the reading filter. Tests use administrator authentication and do not change saved settings.
 
 Realtime profiles can optionally accept JPEG/PNG image messages via the standard `conversation.item.create` / `input_image` event. See [Realtime documentation](REALTIME.md#image-input-vision).
 
 Recorded audio can also be registered with standard Realtime `input_audio` messages when direct audio input is enabled in the Realtime profile. Audio is forwarded to an audio-capable LLM without STT; the test page accepts images and browser-decodable audio files. See [Realtime documentation](REALTIME.md#recorded-audio-input).
+
+#### Emoji and speech expression
+
+Reading correction, removal of emoji outside the allowlist, and automatic annotation can be enabled independently in each TTS Yomi profile. Existing profiles retain their original behavior; both emoji options default to off. The built-in preset contains the 39 IrodoriTTS emoji and meanings supplied for this feature. Automatic annotation shares the existing Yomi LLM call with reading correction; select a chat model even in rule mode if annotation is enabled. Removal alone requires no LLM. Choose subtle, normal or expressive intensity.
+
+Filtering uses Unicode grapheme clusters (including ZWJ sequences, flags, modifiers and keycaps); some pictographic symbols are also considered emoji. Allowed clusters are normalized to their configured spelling. With annotation enabled and removal disabled, newly generated unsupported emoji are discarded, while original unsupported emoji are not explicitly removed. Timeout or failure falls back to the original text with the configured allowlist filtering, never partial LLM output. Both ordinary TTS and Realtime synthesis use the filter without changing conversation history or display text. Empty filtered input returns HTTP 400 for ordinary TTS; Realtime skips synthesis for that segment. Actual expression depends on the installed TTS model. Test with the unified API Test > TTS screen.
+
 
 ### Realtime proactive responses
 
@@ -235,3 +242,10 @@ Recorded audio can also be registered with standard Realtime `input_audio` messa
 
 User-free proactive requests include a backend-only user trigger for strict chat templates. Upstream LLM HTTP error details and message structure are logged and the error detail is returned through standard Realtime events. See the Realtime reference for privacy controls.
 Microphone STT now emits a terminal transcription event for every accepted commit on a live connection, including empty transcripts and cancelled items. Empty input never triggers automatic LLM generation. See [Input transcription lifecycle](REALTIME.md#input-transcription-lifecycle).
+
+
+#### Irodori-TTS v5 tags
+
+Select the expression format in each TTS Yomi profile: `emoji` (v4/v4.1, legacy default), `tags` (v5), or `none`. The existing `emoji_auto` field enables automatic expression annotation in either active format. In `tags` and `none` modes, the removal option removes all emoji; in `emoji` mode it retains the allowlist. v5 tags use short English descriptions and the seven supported scoped tags; generated markup is checked before synthesis. Invalid output or timeout falls back to the original text with the configured emoji removal. Tags are inserted in the same Yomi LLM request, not in the displayed transcript. Select the corresponding format manually for your TTS backend. See [Irodori v5 control guide](https://github.com/Aratako/Irodori-TTS/blob/main/docs/inference.md). Voice/Style captions and backend model installation are outside this feature.
+
+For Irodori v4/v4.1, the default emoji definition source is `irodori`: the server automatically supplies all 39 built-in definitions to the filter and its LLM prompt. No manual definition input is required. Custom definitions are no longer supported; legacy custom values are ignored in favor of the built-in list. Automatic annotation and removal remain independently opt-in.

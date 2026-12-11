@@ -891,6 +891,9 @@ class Session:
                     sentence,converted=pair if pair is not None else (None,None)
                     if sentence is None:return
                     if not sentence.strip():continue
+                    if not converted.strip():
+                        await self.event('response.output_audio_transcript.delta',**common,delta=sentence); spoken+=sentence
+                        continue
                     u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':converted,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
                     r=await self.app.state.client.post(u+'/audio/speech',headers=k,json=body,timeout=120); await check_upstream(r, 'TTS'); raw=pcm24(r.content,self.p['tts_rate']); self.voice_locked=True
                     if self.parent: self.parent.voice_locked=True
@@ -1031,6 +1034,9 @@ class Session:
                         sentence,converted=pair if pair is not None else (None,None)
                         if sentence is None:return
                         if not sentence.strip():continue
+                        if not converted.strip():
+                            await self.event('response.output_audio_transcript.delta',**common,delta=sentence); spoken+=sentence
+                            continue
                         u,m,k=self.upstream(self.p['tts'],'POST /v1/audio/speech'); body=voice_body(self.store,{'model':m,'input':converted,'voice':cfg['audio']['output']['voice'],'response_format':'pcm'},self.p['tts'])
                         r=await self.app.state.client.post(u+'/audio/speech',headers=k,json=body,timeout=120); await check_upstream(r, 'TTS'); raw=pcm24(r.content,self.p['tts_rate']); self.voice_locked=True
                         if self.parent: self.parent.voice_locked=True
