@@ -54,6 +54,21 @@ APIキーの「WS /v1/realtime」を有効にし，利用する公開Realtimeモ
 
 ASR専用は `?intent=transcription` で接続できます（許可済みASR専用プロファイルが1個の場合）．複数ある場合は `?intent=transcription&model=<ID>` と明示します．認識結果は `conversation.item.input_audio_transcription.completed` です．バックエンドの通常のファイル認識APIを発話区間ごとに呼び出す方式で，発話中の部分認識は未対応です．
 
+## 音声認識の状態遷移
+
+受理したマイク音声のcommitごとに，同一item_idの `input_audio_buffer.committed` と `conversation.item.added` を通知します．認識待ちの項目はLLM入力から除外し，認識終了時に `conversation.item.done` と次の終了イベントを1回通知します．
+
+| 認識結果 | 終了イベント | 履歴・自動応答 |
+|---|---|---|
+| 有効な文字列 | `conversation.item.input_audio_transcription.completed` | 履歴に保持．VADのcreate_responseに従う |
+| 空文字列・空白のみ（従来互換のnullも含む） | `conversation.item.input_audio_transcription.completed`（transcriptは空文字列） | 続けてconversation.item.deleted．自動応答・既存応答の中断なし |
+| STT失敗 | `conversation.item.input_audio_transcription.failed` | 項目を削除．自動応答なし |
+| 認識待ち項目の削除 | `conversation.item.input_audio_transcription.failed`（code: transcription_cancelled） | 項目を削除．遅延認識結果は無視 |
+
+クライアントはitem_idとcontent_indexで対応付けてください．`input_audio_buffer.clear` は未コミット音声のみを破棄し，`input_audio_buffer.cleared` を通知します．コミット済み認識は取り消しません．`response.cancel` は応答生成の中断であり，STTの中断ではありません．切断時は認識中・待機中の処理を終了しますが，切断済みクライアントへの終了通知はできません．受理できないcommitはerrorを返し，認識終了イベントは発行しません．`create_response=false` または手動commitの場合はクライアントから `response.create` を送信できます．通常会話の明示的応答は認識待ち処理の終了を待ちます．空認識後でも明示的な能動応答要求は有効です．
+
+互換性上の制限：空認識・失敗時の自動削除，取消エラーコード，認識の直列処理，通常応答が認識終了を待つ動作はGateway独自の方針です．通常会話のresponse.createを認識中に送ると受信ループが待機するため，後続イベントの処理が遅れることがあります．認識中の項目を取り消したい場合は先に削除を要求してください．部分認識，ASRのlogprobs・usage，マイク音声項目の再取得，semantic VAD，ネイティブ音声モデルは未対応です．transcriptionをnullにしてもマイクSTTは必要です（録音済み音声の直接入力は別機能）．応答usage・rate limit通知の生成は行いません．会話項目の通知はGAのadded/doneを使用し，旧createdイベントを重複発行しません．モデル生成項目はresponse.output_item.added/doneを通知しますが，公式APIが定義する通常会話向けの追加のconversation.item.added/done通知は未実装です．VADの割り込みは誤検知を避けるため有効な認識の確定まで遅延させます．idle_timeout_msは未実装です．公式APIへの完全準拠ではありません．
+
 ## 制約・検証範囲
 
 - OpenAI Realtime GA の基本イベントのサブセットを実装．WebRTC・client_secrets・SIP・semantic VADは未実装．ツール呼び出しは基本対応．公式Python SDKによるテキスト対話，管理画面の音声対話，Open WebUIによる音声通話は利用者環境で確認済みです（全機能の結合試験は未実施）．

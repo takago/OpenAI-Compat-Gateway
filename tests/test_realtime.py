@@ -13,6 +13,7 @@ def test_voice_and_realtime(tmp_path, monkeypatch):
     app=create_app()
     calls=[]
     spoken=[]
+    transcripts=iter(['', 'こんにちは'])
     long_sentence='長い文章'*30+'，途中で改行しても\n続きます．'
     chunks=['いらっしゃい','ませ．今日は','いかがですか？次の文です！',long_sentence[:-1],long_sentence[-1:]+'最後の文']
     expected=['いらっしゃいませ．','今日はいかがですか？','次の文です！',long_sentence,'最後の文']
@@ -20,7 +21,7 @@ def test_voice_and_realtime(tmp_path, monkeypatch):
         calls.append(req)
         if req.url.path.endswith('/audio/transcriptions'):
             assert b'RIFF' in req.content
-            return httpx.Response(200,json={'text':'こんにちは'})
+            return httpx.Response(200,json={'text':next(transcripts)})
         if req.url.path.endswith('/chat/completions'):
             body=json.loads(req.content); assert body['reasoning_effort']=='none'; assert body['model']=='real-llm'; assert body['messages'][-1]['content']=='こんにちは'
             return httpx.Response(200,text=''.join('data: '+json.dumps({'choices':[{'delta':{'content':chunk}}]},ensure_ascii=False)+'\n\n' for chunk in chunks)+'data: [DONE]\n\n')
@@ -53,6 +54,15 @@ def test_voice_and_realtime(tmp_path, monkeypatch):
             assert ws.receive_json()['type']=='session.created'
             ws.send_json({'type':'session.update','session':{'type':'realtime','audio':{'input':{'turn_detection':None}}}})
             assert ws.receive_json()['type']=='session.updated'
+            ws.send_json({'type':'input_audio_buffer.append','audio':base64.b64encode(b'\x00\x00'*4800).decode()})
+            ws.send_json({'type':'input_audio_buffer.commit'})
+            empty_events=[ws.receive_json() for _ in range(5)]
+            assert [e['type'] for e in empty_events]==['input_audio_buffer.committed','conversation.item.added','conversation.item.done','conversation.item.input_audio_transcription.completed','conversation.item.deleted']
+            empty_id=empty_events[0]['item_id']
+            assert empty_events[1]['item']['id']==empty_events[2]['item']['id']==empty_events[3]['item_id']==empty_events[4]['item_id']==empty_id
+            assert empty_events[3]['transcript']==''
+            assert not any(r.url.path.endswith('/chat/completions') for r in calls)
+            # The same public WebSocket accepts a subsequent normal utterance.
             ws.send_json({'type':'input_audio_buffer.append','audio':base64.b64encode(b'\x00\x00'*4800).decode()})
             ws.send_json({'type':'input_audio_buffer.commit'})
             while True:
@@ -250,7 +260,8 @@ def test_empty_transcription_preserves_response():
         original=s.task
         for i in range(3): await s.transcribe(b'\x00'*4800,str(i),True)
         assert s.history==[] and s.turn==0 and s.task is original and not original.done()
-        assert [e['type'] for e in events]==['conversation.item.deleted']*3
+        assert [e['type'] for e in events]==['conversation.item.added','conversation.item.done','conversation.item.input_audio_transcription.completed','conversation.item.deleted']*3
+        assert all(e['transcript']=='' for e in events if e['type'].endswith('transcription.completed'))
         s.active=True
         await s.transcribe(b'\x00'*4800,'valid',True)
         assert s.history==[{'id':'valid','role':'user','content':'リボンかわいいね。'}]

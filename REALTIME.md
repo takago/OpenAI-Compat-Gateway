@@ -48,6 +48,21 @@ Send base64-encoded 24 kHz mono PCM16 via `input_audio_buffer.append`. The serve
 
 For transcription-only connections use `?intent=transcription` if exactly one authorized transcription profile exists, or `?intent=transcription&model=<ID>` to select one explicitly. Results arrive as `conversation.item.input_audio_transcription.completed`. Recognition runs after each speech segment; partial transcription while speaking is not implemented.
 
+## Input transcription lifecycle
+
+Each accepted microphone-buffer commit emits `input_audio_buffer.committed` and `conversation.item.added` with the same item ID. The placeholder is excluded from LLM input until recognition finishes. The item is finalized with `conversation.item.done`, then exactly one transcription terminal event while the connection remains usable:
+
+| Outcome | Terminal event | History / automatic response |
+|---|---|---|
+| Nonempty transcript | `conversation.item.input_audio_transcription.completed` | Retained; VAD `create_response` controls automatic response |
+| Empty or whitespace-only transcript (including a null STT text result for legacy backends) | `conversation.item.input_audio_transcription.completed` with `transcript: ""` | `conversation.item.deleted` follows; no automatic response or interruption |
+| STT failure | `conversation.item.input_audio_transcription.failed` | Item deleted; no automatic response |
+| Client deletes a committed item while STT is pending | `conversation.item.input_audio_transcription.failed`, code `transcription_cancelled` | Item deleted; later STT result cannot restore it |
+
+Use `item_id` and `content_index` to correlate events. Clearing the input buffer with `input_audio_buffer.clear` only discards uncommitted audio; it emits `input_audio_buffer.cleared` and does not cancel committed items. `response.cancel` cancels model output, not STT. On disconnect, queued and running STT jobs are cancelled locally; no terminal notification can be delivered over a closed connection. A rejected commit produces `error`, not a transcription event. With `create_response: false` or manual commit, clients can send `response.create`; the default-conversation request waits for queued STT before generating. An explicit response request after an empty transcript can still generate a proactive response (it is not an automatic response).
+
+Compatibility notes: automatic removal of empty/failed audio, the cancellation error code, serialized recognition, and waiting for STT before default-conversation generation are local cascade policies. The default response handler waits inline for outstanding STT, so subsequent WebSocket events may be delayed during that wait; clients needing to delete pending audio should do so before requesting a default response. No partial transcription, ASR logprobs/usage, raw microphone item retrieval, semantic VAD, or native speech-to-speech processing is provided. Microphone STT remains required even if the session transcription setting is null; direct recorded-audio input is a separate feature. Response usage and rate-limit updates are not synthesized. The implementation uses GA `conversation.item.added` / `conversation.item.done` rather than emitting duplicate legacy `conversation.item.created` events. Model-generated items currently use `response.output_item.added` / `response.output_item.done` without the additional default-conversation item lifecycle notifications described by the official API. VAD interruption is deferred until nonempty recognition to avoid false-positive interruption. `idle_timeout_ms` is not implemented. These are scope limits, not full OpenAI protocol parity.
+
 ## Browser test conversation
 
 Open the API Test tab and choose Realtime (or open `/admin/realtime-test` directly). Select a model and voice and start the conversation. No API key is required. HTTPS (or a browser-trusted local secure context) and microphone permission are required. Chrome or Edge is recommended.

@@ -352,6 +352,7 @@ def chat_messages(history):
     results={item.get('tool_call_id') for item in history if item['role']=='tool'}
     valid=set(); messages=[]
     for item in history:
+        if item.get('_pending_asr'): continue
         msg={k:v for k,v in item.items() if k in ('role','content','tool_calls','tool_call_id')}
         if 'tool_calls' in msg:
             msg['tool_calls']=[c for c in msg['tool_calls'] if c['id'] in results]
@@ -373,7 +374,7 @@ def response_input(items, profile, history):
         if not isinstance(obj,dict): raise ValueError('Invalid response input item')
         item=copy.deepcopy(obj); kind=item.get('type')
         if kind=='item_reference':
-            entry=next((h for h in history if h['id']==item.get('id')),None)
+            entry=next((h for h in history if h['id']==item.get('id') and not h.get('_pending_asr')),None)
             if entry is None: raise ValueError('Unknown response input item reference')
             entry=copy.deepcopy(entry)
         elif kind=='message':
@@ -478,6 +479,7 @@ class Session:
         self.app=app; self.store=store; self.upstream_key=upstream_key; self.p=p; self.send=send; self.vad_factory=vad_factory
         self.vad=None; self.pending=bytearray(); self.buffer=bytearray(); self.active=False; self.voiced=0; self.quiet=0; self.clock=0; self.start=0; self.item=None
         self.mcp_call_ids=set(); self.pending_client_calls=set(); self.mcp_authorize=lambda: True; self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
+        self.asr_items={}; self.asr_jobs=set(); self.asr_lock=asyncio.Lock()
         self.independent={}; self.cancel_reason='client_cancelled'; self.active_response_id=None; self.audio_items={}; self.parent=None; self.conversation_id=uid('conv')
         self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt']},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'speech_start_ms':p.get('speech_start_ms',160),'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
         if not p['llm']: self.config.pop('output_modalities'); self.config.pop('instructions'); self.config['audio'].pop('output')
@@ -566,8 +568,11 @@ class Session:
             self.history.append({'id':iid,'role':'assistant','content':None if omit else spoken,'_truncated_audio':omit})
     async def close(self):
         self.closed=True
-        if self.asr_task and not self.asr_task.done():
-            self.asr_task.cancel(); await asyncio.gather(self.asr_task,return_exceptions=True)
+        jobs=list(self.asr_jobs)
+        for job in jobs: job.cancel()
+        await asyncio.gather(*jobs,return_exceptions=True)
+        self.asr_items.clear()
+        self.history=[h for h in self.history if not h.get('_pending_asr')]
         await self.cancel()
         children=list(self.independent.values())
         for child in children:
@@ -597,7 +602,10 @@ class Session:
                 self.voiced=0; self.config=new; await self.event('session.updated',session=new)
             elif t=='input_audio_buffer.append': await self.audio(base64.b64decode(e['audio'],validate=True))
             elif t=='input_audio_buffer.clear': self.buffer.clear(); self.pending.clear(); self.active=False; self.voiced=0; self.item=None; self.quiet=0; self.vad=None; await self.event('input_audio_buffer.cleared')
-            elif t=='input_audio_buffer.commit': await self.commit(False)
+            elif t=='input_audio_buffer.commit':
+                if len(self.buffer)+len(self.pending)<4800: raise ValueError('Audio buffer must contain at least 100 ms')
+                self.buffer.extend(self.pending); self.pending.clear()
+                await self.commit(False)
             elif t=='response.cancel': await self.cancel_response(e.get('response_id'))
             elif t=='response.create':
                 if not self.p['llm']: raise ValueError('Transcription-only session')
@@ -624,14 +632,13 @@ class Session:
                 if conversation=='none':
                     await self.start_independent(cfg)
                 else:
+                    if self.asr_task and not self.asr_task.done(): await asyncio.shield(self.asr_task)
                     if self.pending_client_calls: raise ValueError('Submit all pending function_call_output items before response.create')
-                    if self.task and not self.task.done(): raise ValueError('A response is already active in the default conversation')
-                    if self.asr_task: await asyncio.shield(self.asr_task)
                     if self.task and not self.task.done(): raise ValueError('A response is already active in the default conversation')
                     await self.start_response(cfg)
             elif t=='conversation.item.create':
                 item=copy.deepcopy(e['item']); item['id']=item.get('id') or uid('item'); item['status']='completed'
-                if any(h['id']==item['id'] for h in self.history): raise ValueError('Duplicate item ID')
+                if item['id'] in self.asr_items or any(h['id']==item['id'] for h in self.history): raise ValueError('Duplicate item ID')
                 previous=self.history[-1]['id'] if self.history else None
                 anchor=e.get('previous_item_id'); insertion=len(self.history)
                 if anchor is not None:
@@ -665,6 +672,12 @@ class Session:
                     if h['id']==iid or h.get('_audio_item_id')==iid: h['content']=None; h['_truncated_audio']=True
                 await self.event('conversation.item.truncated',item_id=iid,content_index=index,audio_end_ms=end)
             elif t=='conversation.item.delete':
+                async with self.asr_lock:
+                    pending=self.asr_items.get(e['item_id'])
+                    if pending is not None:
+                        if pending.get('recognition'): pending['recognition'].cancel()
+                        await self.finish_transcription(e['item_id'], error={'type':'transcription_error','code':'transcription_cancelled','message':'Audio item deleted by client'}, discard=True)
+                        return
                 if not any(h['id']==e['item_id'] for h in self.history) and e['item_id'] not in self.audio_items: raise ValueError('Unknown conversation item ID')
                 info=self.audio_items.get(e['item_id'])
                 if info and self.task and not self.task.done() and info['response_id']==self.active_response_id: await self.cancel()
@@ -702,12 +715,43 @@ class Session:
     async def commit(self,auto):
         if len(self.buffer)<4800: raise ValueError('Audio buffer must contain at least 100 ms')
         raw=bytes(self.buffer); self.buffer.clear(); self.active=False; self.voiced=0; self.quiet=0; item=self.item or uid('item'); self.item=None
-        await self.event('input_audio_buffer.committed',item_id=item,previous_item_id=self.history[-1]['id'] if self.history else None)
+        async with self.asr_lock:
+            previous_id=self.history[-1]['id'] if self.history else None
+            await self.event('input_audio_buffer.committed',item_id=item,previous_item_id=previous_id)
+            await self.add_transcription(item,previous_id)
         previous=self.asr_task
         async def ordered():
-            if previous: await previous
-            await self.transcribe(raw,item,auto)
+            if previous:
+                try: await asyncio.shield(previous)
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling(): raise
+            if item in self.asr_items: await self.transcribe(raw,item,auto)
         self.asr_task=asyncio.create_task(ordered())
+        self.asr_jobs.add(self.asr_task)
+        self.asr_task.add_done_callback(self.asr_jobs.discard)
+    async def add_transcription(self,item,previous):
+        obj={'id':item,'type':'message','role':'user','status':'completed','content':[{'type':'input_audio','transcript':None}]}
+        self.asr_items[item]={'item':obj,'recognition':None}
+        self.history.append({'id':item,'role':'user','content':None,'_pending_asr':True})
+        await self.event('conversation.item.added',item=copy.deepcopy(obj),previous_item_id=previous)
+    async def finish_transcription(self,item,text=None,error=None,discard=False):
+        # Caller holds asr_lock. Claim the terminal state exactly once.
+        pending=self.asr_items.pop(item,None)
+        if pending is None: return False
+        obj=pending['item']; obj['content'][0]['transcript']=text
+        if text:
+            for entry in self.history:
+                if entry['id']==item:
+                    entry['content']=text; entry.pop('_pending_asr',None); break
+        else:
+            self.history=[h for h in self.history if h['id']!=item]
+        await self.event('conversation.item.done',item=obj)
+        if error is None:
+            await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
+        else:
+            await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error=error)
+        if discard or not text: await self.event('conversation.item.deleted',item_id=item)
+        return True
     def upstream(self,model,ep):
         m=model_for(self.store,model,ep); b=next(b for b in self.store.backends() if b['id']==m['backend_id']); key=self.upstream_key(b)
         return b['url'],m['upstream_id'],{'Authorization':'Bearer '+key} if key else {}
@@ -717,30 +761,50 @@ class Session:
         for k in ('language','prompt'):
             if tr.get(k):data[k]=tr[k]
         r=await self.app.state.client.post(url+'/audio/transcriptions',headers=h,data=data,files={'file':('speech.wav',wav_bytes(raw),'audio/wav')},timeout=120); await check_upstream(r, 'STT'); text=r.json()['text']
+        if text is not None and not isinstance(text,str): raise ValueError('Invalid STT text')
         text=(text or '').strip()
         return text
     async def transcribe(self,raw,item,auto,turn=None):
-        obj={'id':item,'type':'message','role':'user','status':'completed','content':[{'type':'input_audio','transcript':None}]}
+        async with self.asr_lock:
+            if self.closed: return
+            # Direct callers also get the same item lifecycle as committed input.
+            if item not in self.asr_items:
+                if asyncio.current_task() in self.asr_jobs: return
+                await self.add_transcription(item,self.history[-1]['id'] if self.history else None)
+            recognition=asyncio.create_task(self.recognize(raw))
+            self.asr_items[item]['recognition']=recognition
         try:
-            text=await self.recognize(raw)
+            text=await recognition
+        except asyncio.CancelledError:
+            async with self.asr_lock:
+                if not self.closed:
+                    await self.finish_transcription(item,error={'type':'transcription_error','code':'transcription_cancelled','message':'Audio transcription cancelled'},discard=True)
+            # Item deletion cancels only recognition, not the ordered ASR queue.
+            if self.closed or asyncio.current_task().cancelling(): raise
+            return
+        except Exception:
+            async with self.asr_lock:
+                await self.finish_transcription(item,error={'type':'server_error','code':'transcription_failed','message':'STT request failed'},discard=True)
+            return
+        async with self.asr_lock:
+            if not await self.finish_transcription(item,text=text): return
             if not text:
                 self.trace('STATE','empty_transcription_discarded',{'item_id':item})
-                await self.event('conversation.item.deleted',item_id=item)
                 return
             self.turn+=1; turn=self.turn
-            td=self.config['audio']['input'].get('turn_detection')
-            await self.event('conversation.item.added',item=obj,previous_item_id=self.history[-1]['id'] if self.history else None)
-            obj['content'][0]['transcript']=text; self.history.append({'id':item,'role':'user','content':text}); await self.event('conversation.item.done',item=obj)
-            await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
-            interrupt=td is not None and td.get('interrupt_response',True)
-            self.trace('STATE','transcription_accepted',{'item_id':item,'transcript_chars':len(text),'interrupt':interrupt})
+        td=self.config['audio']['input'].get('turn_detection')
+        interrupt=td is not None and td.get('interrupt_response',True)
+        self.trace('STATE','transcription_accepted',{'item_id':item,'transcript_chars':len(text),'interrupt':interrupt})
+        try:
             if self.p['llm'] and interrupt:
                 await self.cancel('turn_detected')
                 self.pending_client_calls.clear()
-            if auto and self.p['llm'] and not self.pending_client_calls:
+            if auto and self.p['llm'] and not self.pending_client_calls and any(h['id']==item for h in self.history):
                 await self.start_response(turn=turn,interrupt=interrupt)
         except asyncio.CancelledError: raise
-        except Exception: await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error={'type':'server_error','code':'transcription_failed','message':'STT request failed'})
+        except Exception:
+            # ASR already completed: never emit a second terminal ASR event.
+            await self.response_error('Response scheduling failed after transcription')
     def append_tool_result(self,entry):
         # Keep tool results adjacent to their assistant call even if a new user turn arrived.
         for index,h in enumerate(self.history):

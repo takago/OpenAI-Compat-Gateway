@@ -234,3 +234,4 @@ Recorded audio can also be registered with standard Realtime `input_audio` messa
 
 
 User-free proactive requests include a backend-only user trigger for strict chat templates. Upstream LLM HTTP error details and message structure are logged and the error detail is returned through standard Realtime events. See the Realtime reference for privacy controls.
+Microphone STT now emits a terminal transcription event for every accepted commit on a live connection, including empty transcripts and cancelled items. Empty input never triggers automatic LLM generation. See [Input transcription lifecycle](REALTIME.md#input-transcription-lifecycle).
