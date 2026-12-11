@@ -315,6 +315,7 @@ const translations = {
   "公開": "Published",
   "表示": "Visible",
   "非表示": "Hidden",
+  "STT言語（空欄＝自動検出）": "STT language (blank = automatic)",
   "取得失敗 — ": "Discovery failed — ",
   "検出済": "Detected",
   "現在未検出": "Not currently detected",
@@ -547,7 +548,7 @@ function audioEditor(kind,p={}){
  let mcpChecks=null,builtinChecks=null;
  if(voice){field('tts','TTSモデル',p.tts,models('POST /v1/audio/speech'));field('upstream_voice','バックエンド音声ID',p.upstream_voice);const l=node('label','追加パラメータ（JSON）');const a=node('textarea');a.rows=5;a.value=JSON.stringify(p.extra||{},null,2);fields.extra=a;l.append(a);form.append(l);}
  else{
-  group('音声認識（STT）');field('stt','STTモデル',p.stt,models('POST /v1/audio/transcriptions'),true);
+  group('音声認識（STT）');field('stt','STTモデル',p.stt,models('POST /v1/audio/transcriptions'),true);const lang=field('stt_language','STT言語（空欄＝自動検出）',p.stt_language||'');lang.placeholder='ja / en';lang.pattern='[a-z]{2}';lang.maxLength=2;
   group('会話モデル（LLM）');field('llm','LLMモデル（ASRのみの場合は空欄）',p.llm,['',...models('POST /v1/chat/completions')],true);field('reasoning_effort','Reasoning Effort（auto は未指定）',p.reasoning_effort||'auto',['auto','none','low','medium','high'],true);
   group('音声合成（TTS）');field('tts','TTSモデル',p.tts,['',...models('POST /v1/audio/speech')],true);field('voice','既定音声ID',p.voice);field('tts_rate','TTS PCMサンプルレート（Hz）',p.tts_rate??24000);
   group('発話検出（VAD）');field('threshold','VAD閾値',p.threshold??0.5);field('speech_start_ms','発話開始判定（ms）',p.speech_start_ms??160);field('silence_ms','発話終了判定（ms）',p.silence_ms??400);field('prefix_ms','発話前保持（ms）',p.prefix_ms??300);
@@ -561,9 +562,13 @@ function audioEditor(kind,p={}){
   builtinChecks=toolGroup('Built-in Tools',(state.builtin_tools||[]).map(t=>[t.name,t.name+(t.settings.enabled&&t.available?'':' (停止)')]),'rt-builtin-',p.builtin_tools||[]);
   mcpChecks=toolGroup('MCP Servers',(state.mcp_servers||[]).map(s=>[s.id,s.id+(s.enabled?'':' (停止)')]),'rt-mcp-',p.mcp_servers||[]);
  }
- const save=node('button','保存');save.className='primary';const close=actionButton(voice?'閉じる':'キャンセル',()=>root.replaceChildren());
+ const save=node('button','保存');save.className='primary';save.type='submit';const close=actionButton(voice?'閉じる':'キャンセル',()=>root.replaceChildren());
+ const feedback=node('div');feedback.setAttribute('role','status');feedback.setAttribute('aria-live','polite');feedback.style.whiteSpace='pre-wrap';feedback.style.overflowWrap='anywhere';
  if(voice)form.append(save,close);else{const actions=node('div');actions.className='editor-actions';actions.append(close,save);form.append(actions);}
- form.onsubmit=async e=>{e.preventDefault();try{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value]));if(voice)data.extra=JSON.parse(data.extra);else {data.vision_enabled=fields.vision_enabled.checked;data.audio_enabled=fields.audio_enabled.checked;for(const k of ['vision_image_mib','vision_max_images','vision_total_mib'])data[k]=Number(data[k]);data.mcp_servers=checkedIn(mcpChecks);data.builtin_tools=checkedIn(builtinChecks);}if(await act(()=>api('audio-profiles/'+kind,'POST',data)))root.replaceChildren();}catch(err){say(err.message)}};root.append(form);
+ form.append(feedback);
+ function showError(message){feedback.textContent='エラー: '+message;say(feedback.textContent);}
+ form.addEventListener('invalid',e=>{const input=e.target;const label=input.closest('label');showError((label?.firstChild?.textContent||'入力')+'：'+input.validationMessage);},true);
+ form.onsubmit=async e=>{e.preventDefault();if(save.disabled)return;save.disabled=true;feedback.textContent='保存中…';try{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.value]));if(voice)data.extra=JSON.parse(data.extra);else {data.vision_enabled=fields.vision_enabled.checked;data.audio_enabled=fields.audio_enabled.checked;for(const k of ['vision_image_mib','vision_max_images','vision_total_mib'])data[k]=Number(data[k]);data.mcp_servers=checkedIn(mcpChecks);data.builtin_tools=checkedIn(builtinChecks);}await api('audio-profiles/'+kind,'POST',data);await load();say('保存しました');root.replaceChildren();}catch(err){showError(err.message);}finally{save.disabled=false;}};root.append(form);
  if(!voice)form.scrollIntoView({block:'start',behavior:'auto'});
 }
 function renderAudio(){

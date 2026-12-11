@@ -186,7 +186,9 @@ def validate_profile(store, kind, p):
         value=p.get(name,default)
         if isinstance(value,bool) or not isinstance(value,int) or not 1<=value<=maximum: raise HTTPException(400,'Invalid vision limit: '+name)
         limits[name]=value
-    return dict(audio_enabled=audio_enabled,vision_enabled=vision_enabled,**limits,builtin_tools=selected,mcp_servers=mcp_servers,reasoning_effort=effort,id=p['id'],stt=p['stt'],llm=p.get('llm',''),tts=p.get('tts',''),voice=voice,threshold=threshold,silence_ms=silence,prefix_ms=prefix,speech_start_ms=speech_start,tts_rate=rate)
+    language=p.get('stt_language','')
+    if not isinstance(language,str) or (language and not re.fullmatch(r'[a-z]{2}',language)): raise HTTPException(400,'Invalid STT language (use ISO 639-1 or empty)')
+    return dict(stt_language=language,audio_enabled=audio_enabled,vision_enabled=vision_enabled,**limits,builtin_tools=selected,mcp_servers=mcp_servers,reasoning_effort=effort,id=p['id'],stt=p['stt'],llm=p.get('llm',''),tts=p.get('tts',''),voice=voice,threshold=threshold,silence_ms=silence,prefix_ms=prefix,speech_start_ms=speech_start,tts_rate=rate)
 
 class Silero:
     """Per-session recurrent state; shared ONNX runtime session, CPU only."""
@@ -481,7 +483,7 @@ class Session:
         self.mcp_call_ids=set(); self.pending_client_calls=set(); self.mcp_authorize=lambda: True; self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
         self.asr_items={}; self.asr_jobs=set(); self.asr_lock=asyncio.Lock()
         self.independent={}; self.cancel_reason='client_cancelled'; self.active_response_id=None; self.audio_items={}; self.parent=None; self.conversation_id=uid('conv')
-        self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt']},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'speech_start_ms':p.get('speech_start_ms',160),'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
+        self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt'],**({'language':p['stt_language']} if p.get('stt_language') else {})},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'speech_start_ms':p.get('speech_start_ms',160),'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
         if not p['llm']: self.config.pop('output_modalities'); self.config.pop('instructions'); self.config['audio'].pop('output')
     def trace(self, direction, kind, data=None):
         if not self.debug or kind in ('input_audio_buffer.append','response.output_audio.delta','response.output_audio_transcript.delta','response.output_text.delta','response.function_call_arguments.delta','response.mcp_call_arguments.delta'): return
@@ -594,6 +596,12 @@ class Session:
                     if self.voice_locked and voice!=old: raise ValueError('Voice cannot change after audio output')
                     voice_body(self.store,{'voice':voice},self.p['tts'])
                     if new['output_modalities'] not in (['audio'],['text']): raise ValueError('Unsupported output_modalities')
+                tr=new['audio']['input'].get('transcription')
+                if isinstance(tr,dict) and 'language' in tr:
+                    import re
+                    lang=tr['language']
+                    if lang is None or lang=='': tr.pop('language')
+                    elif not isinstance(lang,str) or not re.fullmatch(r'[a-z]{2}',lang): raise ValueError('Invalid STT language (use ISO 639-1 or empty)')
                 td=new['audio']['input'].get('turn_detection')
                 if td is not None:
                     if td.get('type')!='server_vad': raise ValueError('Only server_vad or null is supported')

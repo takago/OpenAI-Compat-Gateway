@@ -277,6 +277,8 @@ def create_app(config_path: str | None = None) -> FastAPI:
     session_secret = store.setting("session_secret")
     admin_enabled = True
     cached: dict[str, float] = {}
+    discovery_failures: dict[str, dict] = {}
+    discovery_locks: dict[str, asyncio.Lock] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -296,29 +298,40 @@ def create_app(config_path: str | None = None) -> FastAPI:
         return os.getenv(env) if env else None
 
     async def refresh_one(row, force=False):
-        if not row["enabled"]:
-            return {"backend": row["id"], "status": "skipped", "message": "Disabled"}
-        if not force and cached.get(row["id"],0) > time.monotonic():
-            return {"backend": row["id"], "status": "cached"}
-        if not row["discover"]:
-            return {"backend": row["id"], "status": "skipped", "message": "Model discovery disabled"}
-        try:
-            headers = {"authorization":"Bearer " + upstream_key(row)} if upstream_key(row) else {}
-            resp = await app.state.client.get(row["url"]+"/models",headers=headers,timeout=8)
-            resp.raise_for_status()
-            payload = resp.json()
-            if not isinstance(payload,dict) or not isinstance(payload.get("data"),list):
-                raise ValueError("Expected JSON object containing data array (OpenAI /v1/models)")
-            ids = {m["id"] for m in payload["data"] if isinstance(m,dict) and isinstance(m.get("id"),str) and m["id"]}
-            store.discover(row["id"],ids)
-            cached[row["id"]] = time.monotonic() + max(1,int(config.get("model_cache_seconds",60)))
-            return {"backend": row["id"], "status": "ok", "models": len(ids)}
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-            LOG.warning("Discovery %s failed: %s",row["id"],e)
-            return {"backend": row["id"], "status": "error", "message": str(e)[:300]}
+        bid = row["id"]
+        if not row["enabled"] or not row["discover"]:
+            return {"backend": bid, "status": "skipped", "message": "Disabled" if not row["enabled"] else "Model discovery disabled"}
+        lock = discovery_locks.setdefault(bid, asyncio.Lock())
+        async with lock:
+            if not force and cached.get(bid, 0) > time.monotonic():
+                return discovery_failures.get(bid, {"backend": bid, "status": "cached"})
+            try:
+                key = upstream_key(row)
+                headers = {"authorization": "Bearer " + key} if key else {}
+                # Bound the complete request, not only individual socket operations.
+                resp = await asyncio.wait_for(app.state.client.get(row["url"]+"/models", headers=headers, timeout=8), timeout=8)
+                resp.raise_for_status()
+                payload = resp.json()
+                if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                    raise ValueError("Expected JSON object containing data array (OpenAI /v1/models)")
+                if any(not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"].strip() for m in payload["data"]):
+                    raise ValueError("Invalid model entry in /v1/models response")
+                ids = {m["id"] for m in payload["data"]}
+                store.discover(bid, ids)
+                discovery_failures.pop(bid, None)
+                cached[bid] = time.monotonic() + max(1, int(config.get("model_cache_seconds", 60)))
+                return {"backend": bid, "status": "ok", "models": len(ids)}
+            except Exception as e:
+                # Never mark previously discovered models absent on a failed poll.
+                detail = str(e) or type(e).__name__
+                LOG.warning("Discovery %s failed: %s", bid, detail)
+                result = {"backend": bid, "status": "error", "message": detail[:300]}
+                discovery_failures[bid] = result
+                cached[bid] = time.monotonic() + 30
+                return result
 
     async def refresh_all(force=False):
-        return await asyncio.gather(*(refresh_one(b,force) for b in store.backends()))
+        return await asyncio.gather(*(refresh_one(b, force) for b in store.backends()))
 
     def public_models(key):
         result=[]
@@ -412,7 +425,8 @@ def create_app(config_path: str | None = None) -> FastAPI:
             suffix="" if path==f"videos/{video_id}" else "/"+path[len(f"videos/{video_id}/"):]
             path="videos/"+quote(raw_id,safe="")+suffix
         else:
-            await refresh_all()
+            # A known published route does not depend on discovery of other backends.
+            # Discovery remains explicit via /v1/models and the admin refresh button.
             candidates=[]
             for m in store.models():
                 if m["published"] and m["seen"] and m["backend_enabled"] and ROUTES[cap] in json.loads(m["endpoints"]):

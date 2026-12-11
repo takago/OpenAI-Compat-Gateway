@@ -299,3 +299,9 @@ The TTS Yomi profile assigned to the API key can enable emoji filtering and auto
 The Yomi profile also supports `expression_format: "tags"` (v5), `"emoji"` (legacy), and `"none"`. v5 annotations are applied to the existing synthesis segment only; scoped tags must close within that segment. No additional Realtime events or model calls are introduced.
 
 For v4/v4.1 expression mode, `emoji_source: "irodori"` automatically selects the built-in 39 emoji definitions; Legacy custom definitions are ignored in favor of the built-in list. No Realtime event changes are required.
+
+### STT language and model discovery
+
+Set `stt_language` in a Realtime profile to a two-letter ISO 639-1 code (e.g. `ja`, `en`), or leave it blank (default) for upstream automatic detection. Override per session via `session.update` at `session.audio.input.transcription.language`; an empty string or null resets detection to automatic. The STT Transcription API Test also exposes the language field.
+
+Model discovery is isolated per backend. Failed discovery preserves the last successful model list and suppresses automatic retries for 30 seconds; manual refresh retries immediately. Normal inference routes using saved model settings rather than polling every backend. Use the model-list API or admin refresh to discover changes. A successful discovery still reflects removed models.
