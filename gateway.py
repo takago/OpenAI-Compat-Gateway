@@ -1041,9 +1041,30 @@ def create_app(config_path: str | None = None) -> FastAPI:
     @app.post("/admin/api/builtin-tools/{name}")
     async def save_builtin_tool(name: str, request: Request):
         admin_guard(request,True)
-        try: config=builtin_tools.validate_settings(name,await request.json())
+        key=''
+        clear=False
+        try:
+            payload=await request.json()
+            if name=='web_search' and isinstance(payload,dict):
+                key=payload.pop('brave_key','')
+                clear=payload.pop('clear_brave_key',False)
+                if type(clear) is not bool or not isinstance(key,str):
+                    raise ValueError()
+                key=key.strip()
+                if key and (clear or len(key)>512 or not key.isascii() or not key.isprintable() or ' ' in key):
+                    raise ValueError()
+            config=builtin_tools.validate_settings(name,payload)
         except (ValueError,TypeError,KeyError): raise HTTPException(400,"Invalid built-in tool settings")
         with store.db() as db:
+            if name=='web_search':
+                db.execute('BEGIN IMMEDIATE')
+                field=builtin_tools.brave.KEY
+                if clear:
+                    db.execute('DELETE FROM settings WHERE name=?',(field,))
+                elif key:
+                    db.execute('INSERT OR REPLACE INTO settings(name,value) VALUES(?,?)',(field,key))
+                if config['enabled'] and config['provider']=='brave' and not db.execute('SELECT 1 FROM settings WHERE name=?',(field,)).fetchone():
+                    raise HTTPException(400,'Brave APIキーを登録してください．')
             db.execute("INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",('builtin_tool:'+name,json.dumps(config)))
         if name=='web_search' and hasattr(store,'search_history'):
             del store.search_history

@@ -8,6 +8,7 @@ from itertools import zip_longest
 from urllib.parse import urlsplit
 
 from .web_search import search, select
+from . import duckduckgo, brave
 from .web_fetch import fetch, web_error
 
 
@@ -105,14 +106,18 @@ async def research(args, cfg):
         except (TypeError, KeyError, IndexError, ValueError) as exc:
             raise ValueError('Invalid search model output') from exc
 
-    async def batch(queries):
+    async def batch(queries, provider):
+        direct_ddg = provider == 'duckduckgo'
+        lookup = {'duckduckgo':duckduckgo.search,'brave':brave.search,'searxng':search}[provider]
+        if direct_ddg:
+            queries = list({q:(q,lang) for q,lang in queries}.values())
         trace['stage'] = 'search'
         async def one(n, query, language):
-            info = dict(page=n)
+            info = dict(page=n,provider=provider)
             trace['searches'].append(info)
             start = time.monotonic()
             try:
-                result = await search({'query':query}, {**cfg,'language':language,'_trace':info if cfg['debug'] else None}, n)
+                result = await lookup({'query':query}, {**cfg,'language':language,'_trace':info if cfg['debug'] else None}, n)
                 trace['received'] += result['received']
                 trace['unresponsive_engines'].extend(result.get('unresponsive_engines',[]))
                 return result['results']
@@ -121,7 +126,7 @@ async def research(args, cfg):
                 return exc
             finally:
                 info['ms'] = round((time.monotonic()-start)*1000)
-        pages = await asyncio.gather(*(one(n+1,q,lang) for n in range(cfg['pages']) for q,lang in queries))
+        pages = await asyncio.gather(*(one(n+1,q,lang) for n in range(cfg['pages'] if provider=='searxng' else 1) for q,lang in queries))
         if all(isinstance(p, Exception) for p in pages):
             raise pages[0]
         # Interleave equal ranks across languages before applying the shared cap.
@@ -160,10 +165,29 @@ async def research(args, cfg):
                          ' Keep exact names and versions. Exclude private details. No unnecessary date filters. '
                          'Format {"query":"...","language":"...","alternative":"...","alternative_language":"..."}.')
         chosen = []
-        for queries in search_batches(plan,mode):
-            rows = await batch(queries)
+        primary = 'duckduckgo' if cfg['provider']=='auto' else cfg['provider']
+        fallback = bool(cfg['url']) and (cfg['provider']=='auto' or (primary=='brave' and cfg['brave_fallback']))
+        trace['provider'] = primary
+        attempts = [(primary,qs) for qs in search_batches(plan,mode)]
+        if primary=='brave':
+            # Pay for a second query only if the first yields no relevant candidates.
+            attempts = [(primary,[pair]) for _,group in attempts for pair in group]
+        while attempts:
+            provider, queries = attempts.pop(0)
+            trace['provider'] = provider
+            try:
+                rows = await batch(queries,provider)
+            except Exception as exc:
+                if not fallback or provider=='searxng':
+                    raise
+                trace['fallback'] = web_error(exc)
+                attempts = [('searxng',queries)]
+                continue
             trace['candidates'] = len(rows)
             if not rows:
+                if fallback and provider!='searxng' and (provider!='brave' or not attempts):
+                    trace['fallback'] = 'No results'
+                    attempts = [('searxng',queries)]
                 continue
             candidates = [dict(id=i,domain=urlsplit(r['url']).hostname,title=r.get('title','')[:140],
                                snippet=r.get('content','')[:240],date=r.get('publishedDate',''))
@@ -178,6 +202,9 @@ async def research(args, cfg):
                 raise ValueError('No valid source IDs')
             if chosen:
                 break
+            if fallback and provider!='searxng' and (provider!='brave' or not attempts):
+                trace['fallback'] = 'No relevant candidates'
+                attempts = [('searxng',queries)]
         if not chosen:
             if not rows and (trace['unresponsive_engines'] or any('error' in p for p in trace['searches'])):
                 raise ValueError('Search incomplete: engine or page failures')

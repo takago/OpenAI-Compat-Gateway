@@ -56,6 +56,8 @@ async def fetch(args, settings):
 def web_error(exc):
     """Expose stable causes only, never HTTP bodies or exception reprs."""
     import jsonschema
+    from .brave import BraveError
+    if isinstance(exc,BraveError): return str(exc)
     if isinstance(exc, json.JSONDecodeError):
         return 'Invalid JSON response'
     if isinstance(exc, jsonschema.ValidationError):
@@ -67,6 +69,7 @@ def web_error(exc):
     if isinstance(exc, (httpx.RequestError, OSError)):
         return 'Connection failed'
     if isinstance(exc, ValueError) and str(exc) in {
+        'DuckDuckGo challenge or empty response', 'DuckDuckGo unexpected HTML',
         'Search incomplete: engine or page failures', 'Empty query', 'Select an available search model', 'Invalid search model output', 'No valid source IDs', 'Configure SearXNG URL first', 'Search response too large',
         'Invalid SearXNG JSON response', 'Unsupported content type',
         'Unexpected compressed response', 'No extractable page content',
