@@ -1,6 +1,7 @@
 """Public-only HTTP fetch: pin the validated IP, preserve TLS hostname, recheck redirects."""
 import asyncio
 import ipaddress
+import json
 import socket
 import ssl
 import httpx
@@ -50,3 +51,26 @@ async def fetch(args, settings):
             limit=settings['max_chars']
             return {'url':str(original),'content':text[:limit],'truncated':len(text)>limit,'untrusted_external_content':True}
         raise ValueError('Too many redirects')
+
+
+def web_error(exc):
+    """Expose stable causes only, never HTTP bodies or exception reprs."""
+    import jsonschema
+    if isinstance(exc, json.JSONDecodeError):
+        return 'Invalid JSON response'
+    if isinstance(exc, jsonschema.ValidationError):
+        return 'Invalid tool arguments'
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return 'Timeout'
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f'HTTP {exc.response.status_code}'
+    if isinstance(exc, (httpx.RequestError, OSError)):
+        return 'Connection failed'
+    if isinstance(exc, ValueError) and str(exc) in {
+        'Search incomplete: engine or page failures', 'Empty query', 'Select an available search model', 'Invalid search model output', 'No valid source IDs', 'Configure SearXNG URL first', 'Search response too large',
+        'Invalid SearXNG JSON response', 'Unsupported content type',
+        'Unexpected compressed response', 'No extractable page content',
+        'Page too large', 'Too many redirects', 'Tool output too large'
+    }:
+        return str(exc)
+    return 'Invalid response or unavailable resource'

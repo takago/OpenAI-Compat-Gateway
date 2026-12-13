@@ -126,6 +126,8 @@ def profiles(store, kind):
         rows = [json.loads(r[0]) for r in db.execute('SELECT data FROM audio_profiles WHERE kind=? ORDER BY id',(kind,))]
     if kind == 'realtime':
         for row in rows:
+            if 'web_fetch' in row.get('builtin_tools',[]):
+                row['builtin_tools']=[n for n in row['builtin_tools'] if n!='web_fetch']
             row['reasoning_effort'] = stored_effort(row.get('reasoning_effort'))
     return rows
 

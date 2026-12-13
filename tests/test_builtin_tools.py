@@ -7,7 +7,8 @@ import httpx
 import pytest
 import builtin_tools as bt
 from builtin_tools.calculator import evaluate
-from builtin_tools.web_fetch import pin,public_ip
+from builtin_tools.web_fetch import pin,public_ip,fetch
+from builtin_tools.web_search import search
 from management import Store
 from test_mcp import registry,make_session,stream,call,install_mocks
 
@@ -52,8 +53,8 @@ async def test_search(monkeypatch):
         assert kw['verify'].check_hostname
         return real(transport=httpx.MockTransport(upstream),**kw)
     monkeypatch.setattr(httpx,'AsyncClient',client_factory)
-    result,_=await bt.execute('web_search',{'query':'AI'},bt.validate_settings('web_search',{'url':'http://searx.local','enabled':True}))
-    assert json.loads(result)['structuredContent']['results'][0]['title']=='AI'
+    result=await search({'query':'AI'},bt.validate_settings('web_search',{'url':'http://searx.local','enabled':True}))
+    assert result['results'][0]['title']=='AI'
 
 @pytest.mark.asyncio
 async def test_builtin_and_external(tmp_path,monkeypatch):
@@ -107,10 +108,10 @@ async def test_fetch_pinned_and_redirect(monkeypatch):
         assert kw['verify'].check_hostname
         return real(transport=httpx.MockTransport(upstream),**kw)
     monkeypatch.setattr(httpx,'AsyncClient',client_factory)
-    settings=bt.validate_settings('web_fetch',{})
-    result,_=await bt.execute('web_fetch',{'url':'https://example.com/'},settings)
-    assert json.loads(result)['structuredContent']['content']=='hello world'
-    with pytest.raises(ValueError): await bt.execute('web_fetch',{'url':'https://example.com/redirect'},settings)
+    settings={'timeout':15,'max_chars':12000}
+    result=await fetch({'url':'https://example.com/'},settings)
+    assert result['content']=='hello world'
+    with pytest.raises(ValueError): await fetch({'url':'https://example.com/redirect'},settings)
 
 @pytest.mark.asyncio
 async def test_html_extraction_adapter(monkeypatch):
@@ -123,5 +124,5 @@ async def test_html_extraction_adapter(monkeypatch):
         assert b'<article>' in raw and kw['output_format']=='markdown' and kw['include_comments'] is False
         return '# Hello'
     monkeypatch.setitem(sys.modules,'trafilatura',SimpleNamespace(extract=extract))
-    result,_=await bt.execute('web_fetch',{'url':'https://example.com/'},bt.validate_settings('web_fetch',{}))
-    assert json.loads(result)['structuredContent']['content']=='# Hello'
+    result=await fetch({'url':'https://example.com/'},{'timeout':15,'max_chars':12000})
+    assert result['content']=='# Hello'

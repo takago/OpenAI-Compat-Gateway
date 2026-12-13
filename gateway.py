@@ -1045,6 +1045,22 @@ def create_app(config_path: str | None = None) -> FastAPI:
         except (ValueError,TypeError,KeyError): raise HTTPException(400,"Invalid built-in tool settings")
         with store.db() as db:
             db.execute("INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",('builtin_tool:'+name,json.dumps(config)))
+        if name=='web_search' and hasattr(store,'search_history'):
+            del store.search_history
+        return {"ok":True}
+
+    @app.get("/admin/api/search-history")
+    async def search_history(request: Request):
+        admin_guard(request)
+        enabled=builtin_tools.settings(store,'web_search')['debug']
+        return JSONResponse({'enabled':enabled,'entries':list(getattr(store,'search_history',())) if enabled else []},
+                            headers={'Cache-Control':'no-store'})
+
+    @app.post("/admin/api/search-history/clear")
+    async def clear_search_history(request: Request):
+        admin_guard(request,True)
+        if hasattr(store,'search_history'):
+            del store.search_history
         return {"ok":True}
 
     @app.post("/admin/api/builtin-tools/{name}/test")
@@ -1053,8 +1069,30 @@ def create_app(config_path: str | None = None) -> FastAPI:
         if name not in builtin_tools.TOOLS: raise HTTPException(404,"Unknown built-in tool")
         if not builtin_tools.available(name): raise HTTPException(503,"Install requirements-tools.txt")
         try:
-            output,_=await builtin_tools.execute(name,await request.json(),builtin_tools.settings(store,name))
+            def resolve(model,endpoint):
+                from realtime import model_for
+                m=model_for(store,model,endpoint)
+                backend=next(b for b in store.backends() if b['id']==m['backend_id'])
+                key=upstream_key(backend)
+                return backend['url'],m['upstream_id'],{'Authorization':'Bearer '+key} if key else {}
+            config=builtin_tools.settings(store,name)
+            default_model=None
+            if name=='web_search' and not config['model']:
+                profile_id=request.query_params.get('realtime_profile')
+                available={m['public_id'] for m in store.models()
+                           if m['published'] and m['seen'] and m['backend_enabled']
+                           and 'POST /v1/chat/completions' in json.loads(m['endpoints'])}
+                candidates={p['llm'] for p in profiles(store,'realtime')
+                            if p.get('llm') in available and (profile_id is None or p['id']==profile_id)}
+                if not candidates:
+                    raise HTTPException(400,'利用できるRealtimeプロファイルがありません．会話モデルの設定と公開状態を確認してください．')
+                if len(candidates)>1:
+                    raise HTTPException(400,'テスト用のRealtimeプロファイルを選択してください．')
+                default_model=candidates.pop()
+            output,_=await builtin_tools.run(store,name,await request.json(),config,
+                                             "Admin",client=app.state.client,resolve=resolve,default_model=default_model)
             return json.loads(output)
+        except HTTPException: raise
         except Exception: raise HTTPException(400,"Tool test failed; check arguments, configuration and connectivity")
 
     @app.post("/admin/api/mcp-servers")

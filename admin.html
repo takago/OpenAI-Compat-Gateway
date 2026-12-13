@@ -605,17 +605,62 @@ async function inspectMcp(p){
  const save=node('button','選択したツールのみ許可');save.className='primary';form.append(save,actionButton('閉じる',()=>root.replaceChildren()));form.onsubmit=async e=>{e.preventDefault();const allowed_tools=checks.filter(([i])=>i.checked).map(([,name])=>name);if(await act(()=>api('mcp-servers','POST',{...p,allow_all:false,allowed_tools})))root.replaceChildren();};root.append(form);
  }catch(e){root.replaceChildren(node('p','エラー: '+e.message));}
 }
-const builtinExamples={get_current_time:{},get_calendar:{year:new Date().getFullYear(),month:new Date().getMonth()+1},calculate:{expression:'sqrt(2)*3'},web_search:{query:'OpenAI'},web_fetch:{url:'https://example.com/'}};
-const builtinLabels={enabled:'有効',timezone:'Timezone',url:'SearXNG URL',language:'Language',max_results:'検索結果数',timeout:'タイムアウト（秒）',max_chars:'最大文字数'};
+const builtinExamples={get_current_time:{},get_calendar:{year:new Date().getFullYear(),month:new Date().getMonth()+1},calculate:{expression:'sqrt(2)*3'},web_search:{query:'SearXNGの特徴を公式資料で調べて'}};
+const builtinLabels={enabled:'有効',timezone:'Timezone',url:'SearXNG URL',language:'検索言語（auto で自動，空欄でサーバ既定）',answer_language:'回答言語（検索結果の要約）',model:'検索用LLM',reasoning_effort:'Reasoning Effort',pages:'検索ページ数（1～3）',max_results:'最大候補数（1～50）',max_fetch:'本文取得数（1～5）',page_chars:'本文文字数／ページ（500～8000）',summary_chars:'要約文字数（100～3000）',engines:'検索エンジン（カンマ区切り）',categories:'カテゴリ（カンマ区切り）',safesearch:'SafeSearch（空欄または0～2）',debug:'検索履歴を記録（全利用者の検索語・URL・抜粋を直近20件までメモリに保持）',timeout:'タイムアウト（秒）',max_chars:'最大文字数'};
 function builtinEditor(t,test=false){
  const root=E('builtin-editor');root.replaceChildren();const form=node('form');form.className='panel editor-grid';form.append(node('h3',t.name));
- const fields={};let args=null;
+ const fields={};let args=null,testProfile=null;
+ if(t.name==='web_search'){
+   const hint=node('p',test?'query に質問または公開URLを指定します．テスト時の選択は保存設定に影響しません．':'検索言語 auto では最大2言語で検索し，指定した回答言語で要約します．検索用LLMが空欄の場合はRealtimeの会話モデルを使用します．検索設定の保存で履歴は消去されます．');
+   hint.style.gridColumn='1/-1';form.append(hint);
+   if(test&&!t.settings.model){
+     const ids=new Set(state.models.filter(m=>m.published&&m.seen&&m.backend_enabled&&arr(m.endpoints).includes('POST /v1/chat/completions')).map(m=>m.public_id));
+     const profiles=(state.realtime||[]).filter(p=>ids.has(p.llm));
+     const label=node('label','テスト用Realtimeプロファイル');
+     testProfile=node('select');testProfile.required=true;
+     if(new Set(profiles.map(p=>p.llm)).size!==1)testProfile.add(new Option(profiles.length?'選択してください':'利用できる会話モデルがありません',''));
+     for(const p of profiles)testProfile.add(new Option(p.id+' ／ '+p.llm,p.id));
+     label.append(testProfile);form.append(label);
+     if(!profiles.length)hint.textContent='Realtimeプロファイルに公開中の会話モデルを設定するか，検索用LLMを指定してください．';
+   }
+ }
  if(test){const l=node('label','Arguments (JSON)');args=node('textarea');args.rows=5;args.value=JSON.stringify(builtinExamples[t.name]||{},null,2);l.append(args);form.append(l);const details=node('details');details.append(node('summary','JSON Schema'),node('pre',JSON.stringify(t.input_schema,null,2)));form.append(details);}
- else for(const [key,value] of Object.entries(t.settings)){const l=node('label',builtinLabels[key]||key),i=node('input');i.type=typeof value==='boolean'?'checkbox':typeof value==='number'?'number':'text';if(i.type==='checkbox')i.checked=value;else i.value=value;if(key==='url')i.placeholder='http://searxng.local:8080';fields[key]=i;l.append(i);form.append(l);}
+ else for(const [key,value] of Object.entries(t.settings)){const l=node('label',builtinLabels[key]||key),i=node(['model','reasoning_effort','answer_language'].includes(key)?'select':'input');
+ if(key==='model'){
+   i.add(new Option('Realtimeの会話モデルを使用',''));
+   for(const m of state.models.filter(m=>m.published&&m.seen&&m.backend_enabled&&arr(m.endpoints).includes('POST /v1/chat/completions')))i.add(new Option(m.public_id,m.public_id));
+   if(value&&![...i.options].some(o=>o.value===value))i.add(new Option(value+'（利用不可）',value));
+ }else if(key==='answer_language'){
+   for(const [v,label] of Object.entries({ja:'日本語',en:'英語','zh-CN':'中国語（簡体字）','zh-TW':'中国語（繁体字）',ko:'韓国語',fr:'フランス語',de:'ドイツ語',es:'スペイン語'}))i.add(new Option(label,v));
+ }else if(key==='reasoning_effort'){
+   for(const v of ['auto','none','low','medium','high'])i.add(new Option(v,v));
+ }else i.type=typeof value==='boolean'?'checkbox':typeof value==='number'?'number':'text';if(i.type==='checkbox')i.checked=value;else i.value=value;if(key==='language'){
+   const list=node('datalist');list.id='search-languages';
+   for(const [v,t] of [['auto','自動（最大2言語）'],['ja-JP','日本語'],['en','英語'],['zh-CN','中国語']])list.append(new Option(t,v));
+   i.setAttribute('list',list.id);i.placeholder='サーバ既定';l.append(list);
+ }if(key==='engines')i.placeholder='例 google,bing（空欄で既定）';if(key==='categories')i.placeholder='例 general';if(key==='url')i.placeholder='http://searxng.local:8080';fields[key]=i;l.append(i);form.append(l);}
  const submit=node('button',test?'実行':'保存');submit.className='primary';form.append(submit,actionButton('閉じる',()=>root.replaceChildren()));const result=node('pre');result.style.whiteSpace='pre-wrap';result.style.overflowWrap='anywhere';form.append(result);
- form.onsubmit=async e=>{e.preventDefault();submit.disabled=true;try{if(test){result.textContent=JSON.stringify(await api('builtin-tools/'+encodeURIComponent(t.name)+'/test','POST',JSON.parse(args.value)),null,2);}else{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.type==='checkbox'?v.checked:v.type==='number'?Number(v.value):v.value]));if(await act(()=>api('builtin-tools/'+encodeURIComponent(t.name),'POST',data)))root.replaceChildren();}}catch(err){result.textContent=err.message;}finally{submit.disabled=false;}};root.append(form);
+ form.onsubmit=async e=>{e.preventDefault();submit.disabled=true;try{if(test){result.textContent=JSON.stringify(await api('builtin-tools/'+encodeURIComponent(t.name)+'/test'+(testProfile?'?realtime_profile='+encodeURIComponent(testProfile.value):''),'POST',JSON.parse(args.value)),null,2);}else{const data=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.type==='checkbox'?v.checked:v.type==='number'?Number(v.value):v.value]));if(await act(()=>api('builtin-tools/'+encodeURIComponent(t.name),'POST',data)))root.replaceChildren();}}catch(err){result.textContent=err.message;}finally{submit.disabled=false;}};root.append(form);
 }
-function renderBuiltin(){const body=makeTable(E('builtin-list'),['ツール','状態','操作']);for(const t of state.builtin_tools||[]){const tr=node('tr');appendCell(tr,t.name);const cell=appendCell(tr,'');cell.append(statusBadge(!t.available?'依存ライブラリ未導入':t.settings.enabled?'有効':'停止',t.available&&t.settings.enabled));appendActions(tr,[['設定',()=>builtinEditor(t)],['テスト',()=>builtinEditor(t,true)]]);body.append(tr);}}
+async function searchHistory(){
+ const root=E('builtin-editor'),panel=node('div');panel.className='panel';root.replaceChildren(panel);
+ const summary=node('p','読み込み中…');
+ panel.append(node('h3','検索履歴'),actionButton('更新',searchHistory),actionButton('消去',async()=>{
+   try{await api('search-history/clear','POST');await searchHistory()}catch(e){summary.textContent=e.message}
+ }),actionButton('閉じる',()=>root.replaceChildren()),summary);
+ try{
+   const data=await api('search-history');
+   summary.textContent=data.enabled?'直近 '+data.entries.length+' 件（新しい順）．行を開くと引数，送信条件，検索結果を確認できます．':'記録は無効です．web_search の設定で「検索履歴を記録」を有効にしてください．';
+   for(const row of data.entries){
+     const d=node('details'),pre=node('pre',JSON.stringify(row,null,2));
+     pre.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;max-height:26rem;overflow:auto';
+     const status=row.error||('取得 '+row.received+' 件 → 出典 '+row.returned+' 件 ／ エンジン障害 '+(row.unresponsive_engines||[]).length+' 件');
+     const line=node('summary',[new Date(row.time).toLocaleString(),row.origin,row.arguments?.query,status,row.elapsed_ms+' ms'].join('  '));
+     line.style.cssText='cursor:pointer;overflow-wrap:anywhere;padding:8px 0';d.append(line,pre);panel.append(d);
+   }
+ }catch(e){summary.textContent=e.message}
+}
+function renderBuiltin(){const body=makeTable(E('builtin-list'),['ツール','状態','操作']);for(const t of state.builtin_tools||[]){const tr=node('tr');appendCell(tr,t.name);const cell=appendCell(tr,'');cell.append(statusBadge(!t.available?'依存ライブラリ未導入':t.settings.enabled?'有効':'停止',t.available&&t.settings.enabled));appendActions(tr,[['設定',()=>builtinEditor(t)],['テスト',()=>builtinEditor(t,true)],...(t.name==='web_search'?[['検索履歴',searchHistory]]:[])]);body.append(tr);}}
 function renderMcp(){const body=makeTable(E('mcp-list'),['MCP Server ID','MCP URL','状態','許可ツール','操作']);for(const p of state.mcp_servers||[]){const tr=node('tr');appendCell(tr,p.id);appendCell(tr,p.url);const cell=appendCell(tr,'');cell.append(statusBadge(p.enabled?'有効':'停止',p.enabled));appendCell(tr,p.allow_all?'すべて':(p.allowed_tools||[]).join(', ')||'—');appendActions(tr,[['Tools',()=>inspectMcp(p)],['編集',()=>mcpEditor(p)],['削除',()=>{if(confirm(p.id+' を削除しますか？'))act(()=>api('mcp-servers/'+encodeURIComponent(p.id),'DELETE'))},'danger']]);body.append(tr);}}
 E('mcp-add').onclick=()=>mcpEditor();
 function render(){

@@ -74,9 +74,14 @@ async def discover(session,cfg,functions):
             alias=alias[:45]+'_'+hashlib.sha256(('builtin\0'+name).encode()).hexdigest()[:18]
         if alias in names: raise ValueError('Duplicate tool alias')
         names.add(alias)
-        mapping[alias]=({'id':'builtin','provider':'builtin','settings':config},name,t['input_schema'])
-        visible.append({k:t[k] for k in ('description','input_schema')}|{'name':name})
-        functions.append({'type':'function','function':{'name':alias,'description':t['description'],'parameters':t['input_schema']}})
+        schema=t['input_schema']
+        description=t['description']
+        if name=='web_search':
+            language=builtin_tools.ANSWER_LANGUAGES[config['answer_language']][0]
+            description+=f' Present the research findings to the user in {language}.'
+        mapping[alias]=({'id':'builtin','provider':'builtin','settings':config},name,schema)
+        visible.append({'description':description,'input_schema':schema,'name':name})
+        functions.append({'type':'function','function':{'name':alias,'description':description,'parameters':schema}})
     if visible:
         iid='item_'+uuid.uuid4().hex
         item={'id':iid,'type':'mcp_list_tools','server_label':'builtin','tools':visible}
@@ -124,7 +129,8 @@ async def execute(session, target, arguments):
             if not profile or name not in profile.get('builtin_tools',[]) or name not in session.p.get('builtin_tools',[]) or not config['enabled'] or config!=server['settings']:
                 raise ValueError('Builtin permission changed')
             if len(arguments.encode())>65536: raise ValueError('Arguments too large')
-            return await builtin_tools.execute(name,json.loads(arguments),config)
+            return await builtin_tools.run(session.store,name,json.loads(arguments),config,'Realtime',
+                client=session.app.state.client,resolve=session.upstream,default_model=session.p.get('llm'))
         # Re-check current administrator policy and prevent execution after URL/credential change.
         current=next((s for s in mcp_client.servers(session.store) if s['id']==server['id']),None)
         from realtime import get_profile
