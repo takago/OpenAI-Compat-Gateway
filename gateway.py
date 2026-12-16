@@ -30,6 +30,7 @@ from realtime import profiles, validate_profile, voice_body, install_ws, CAP
 import mcp_client
 import yomi_filter
 import builtin_tools
+from websocket_proxy import create_proxy_ws
 
 LOG = logging.getLogger("compat_gateway")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -1171,7 +1172,9 @@ def create_app(config_path: str | None = None) -> FastAPI:
         if csrf_value is None: return True
         return isinstance(csrf_value,str) and hmac.compare_digest(csrf_value,session_csrf(session_secret,token))
 
-    install_ws(app,store,upstream_key,test_socket_guard)
+    proxy_socket = create_proxy_ws(store, upstream_key, validate_proxy_path)
+    install_ws(app,store,upstream_key,test_socket_guard,passthrough_socket=proxy_socket)
+    app.add_api_websocket_route("/v1/{path:path}", proxy_socket)
     return app
 
 

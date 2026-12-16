@@ -1136,7 +1136,7 @@ class Session:
                 await self.event('response.done',response=resp)
             self.finishing=False
 
-def install_ws(app,store,upstream_key,admin_guard=None):
+def install_ws(app,store,upstream_key,admin_guard=None,*,passthrough_socket=None):
     async def run(ws,secret,name,already_accepted=False,admin_check=None):
         key={"id":0,"capabilities":'["*"]',"models":'["*"]'} if admin_check and secret is None else (store.key_for(secret) if secret else None)
         if key and ws.query_params.get('intent')=='transcription' and not name:
@@ -1167,7 +1167,12 @@ def install_ws(app,store,upstream_key,admin_guard=None):
     @app.websocket('/v1/realtime')
     async def realtime_socket(ws:WebSocket):
         auth=ws.headers.get('authorization','')
-        await run(ws,auth[7:].strip() if auth.lower().startswith('bearer ') else '',ws.query_params.get('model'))
+        secret=auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+        # Dedicated keys select their backend even on a standard API path.
+        if passthrough_socket and secret and len(secret)<=512 and store.dedicated_backend_for(secret):
+            await passthrough_socket(ws, 'realtime')
+            return
+        await run(ws,secret,ws.query_params.get('model'))
 
     if admin_guard is not None:
         @app.websocket('/admin/realtime-test/ws')

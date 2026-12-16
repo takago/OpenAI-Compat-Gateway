@@ -53,6 +53,14 @@ Each Passthrough Key is linked to exactly **one registered backend**, regardless
 
 **Why this matters:** A new or changed `/v1/` endpoint in vLLM, SGLang, Irodori, or Kokoro can be used without updating gateway routing tables. Only the client request path and payload need to match the backend's API. Passthrough is not a compatibility translator: it does not make unsupported endpoints work on a backend.
 
+### WebSocket passthrough
+
+Passthrough keys also forward WebSocket connections under `/v1/` to their assigned backend (HTTP → WS, HTTPS → WSS). Send `Authorization: Bearer <passthrough-key>` during the upgrade. The gateway substitutes the configured upstream bearer key, preserves the path and query, negotiates the requested subprotocol, and relays text and binary messages in both directions. WebSocket redirects are not followed. The maximum message size is 16 MiB (also subject to server and proxy limits). Revoked, expired or disabled keys and disabled or changed backend destinations terminate existing sessions. Integration keys retain the existing integrated `/v1/realtime` API; passthrough keys forward that path to their assigned backend as well.
+
+Authentication must be provided in the upgrade request. No authentication message after upgrade is interpreted by the gateway. Application messages, including JSON, are relayed unchanged. Browser clients that cannot set Authorization headers need a trusted client or server-side bridge.
+
+Apache 2.4.47+ can proxy these connections with `ProxyPass /v1/ http://127.0.0.1:8765/v1/ upgrade=websocket`. Keep the existing proxy configuration if it already supports WebSocket upgrade.
+
 ## Installation
 
 Requires Linux (e.g. Ubuntu or Linux Mint), Python 3 with venv support, Git, and systemd. On Ubuntu-based systems, install missing prerequisites with `sudo apt install git python3 python3-venv ca-certificates`.

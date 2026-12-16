@@ -6,3 +6,5 @@ python-multipart>=0.0.20,<1
 jsonschema>=4.23,<5
 
 regex>=2024.11.6
+
+websockets>=15,<17
