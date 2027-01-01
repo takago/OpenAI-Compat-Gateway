@@ -275,6 +275,22 @@ async def test_discovery_cache_policy_and_expiration(tmp_path,monkeypatch):
     assert len(calls)==3
 
 
+def test_bounded_mcp_cache_replacement_and_expiry(monkeypatch):
+    import realtime_tools as rt
+    monkeypatch.setattr(rt, 'MAX_CACHE_SERVERS', 2)
+    monkeypatch.setattr(rt.time, 'monotonic', lambda: 10)
+    entries = {}
+    rt._put_bounded(entries, 'a', (9, b'a'))
+    rt._put_bounded(entries, 'b', (20, b'b'))
+    rt._put_bounded(entries, 'b', (30, b'updated'))
+    assert list(entries) == ['a', 'b']
+    rt._prune_expired(entries)
+    assert entries == {'b': (30, b'updated')}
+    rt._put_bounded(entries, 'c', (40, b'c'))
+    rt._put_bounded(entries, 'd', (50, b'd'))
+    assert list(entries) == ['c', 'd']
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('with_mcp',[False,True])
 async def test_argument_events_live(tmp_path,monkeypatch,with_mcp):

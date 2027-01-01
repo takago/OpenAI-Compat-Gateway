@@ -36,6 +36,7 @@ def configured_servers(store, profile, cfg):
 DISCOVERY_TTL = 30.0
 DISCOVERY_TIMEOUT = 3.0
 FAILURE_COOLDOWN = 30.0
+MAX_CACHE_SERVERS = 32
 LOG = logging.getLogger('compat_gateway.realtime.mcp')
 
 
@@ -56,12 +57,22 @@ def _fingerprint(server):
     return hashlib.sha256(json.dumps(server, sort_keys=True).encode()).digest()
 
 
+def _prune_expired(entries):
+    now = time.monotonic()
+    for key, entry in list(entries.items()):
+        if entry[0] <= now:
+            del entries[key]
+
+
+def _put_bounded(entries, key, value):
+    if len(entries) >= MAX_CACHE_SERVERS and key not in entries:
+        entries.pop(next(iter(entries)))
+    entries[key] = value
+
+
 def _cooling_down(session, server):
     failures = _state(session, '_mcp_failures')
-    now = time.monotonic()
-    for key, entry in list(failures.items()):
-        if entry[0] <= now:
-            del failures[key]
+    _prune_expired(failures)
     entry = failures.get(server['id'])
     return bool(entry and entry[1] == _fingerprint(server))
 
@@ -73,9 +84,7 @@ def _mark_failure(session, server, stage, exc):
     if sid in cache and cache[sid][1] == fingerprint:
         cache.pop(sid, None)
     failures = _state(session, '_mcp_failures')
-    if len(failures) >= 32 and sid not in failures:
-        failures.pop(next(iter(failures)))
-    failures[sid] = (time.monotonic() + FAILURE_COOLDOWN, fingerprint)
+    _put_bounded(failures, sid, (time.monotonic() + FAILURE_COOLDOWN, fingerprint))
     # Exception strings/tracebacks can contain endpoint credentials or tool data.
     LOG.warning('MCP server=%s stage=%s failure=%s cooldown=%ss',
                 sid, stage, type(exc).__name__, FAILURE_COOLDOWN)
@@ -86,10 +95,7 @@ async def cached_tools(session, server):
     if _cooling_down(session, server):
         raise MCPUnavailable('MCP server is temporarily unavailable')
     cache = _state(session, '_mcp_discovery_cache')
-    now = time.monotonic()
-    for key, entry in list(cache.items()):
-        if entry[0] <= now:
-            del cache[key]
+    _prune_expired(cache)
     fingerprint = _fingerprint(server)
     key = server['id']
     entry = cache.get(key)
@@ -103,9 +109,7 @@ async def cached_tools(session, server):
     except Exception as exc:
         _mark_failure(session, server, 'discovery', exc)
         raise MCPUnavailable('MCP tool discovery failed') from None
-    if len(cache) >= 32:
-        cache.pop(next(iter(cache)))
-    cache[key] = (time.monotonic() + DISCOVERY_TTL, fingerprint, copy.deepcopy(tools))
+    _put_bounded(cache, key, (time.monotonic() + DISCOVERY_TTL, fingerprint, copy.deepcopy(tools)))
     return tools
 
 

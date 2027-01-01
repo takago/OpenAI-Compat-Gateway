@@ -1,5 +1,5 @@
-import yomi_filter
 """Local cascade Realtime engine. PCM16 mono 24 kHz; GA event subset."""
+import yomi_filter
 import asyncio, base64, binascii, copy, io, json, logging, os, re, time, uuid, wave
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 import mcp_client
@@ -508,6 +508,25 @@ class Session:
         if self.p.get('mcp_servers') or any(isinstance(t,dict) and t.get('type')=='mcp' for t in cfg.get('tools',[])):
             realtime_tools.configured_servers(self.store,self.p,cfg)
         return tools,choice
+    def speech_start_ms(self, turn_detection):
+        """Resolve the internal onset duration or the temporary legacy override."""
+        return int(turn_detection.get('speech_start_ms', self.p.get('speech_start_ms', 160)))
+
+    @staticmethod
+    def legacy_interruption(turn_detection):
+        """Only explicitly legacy clients defer interruption until STT completes."""
+        return (turn_detection is not None
+                and 'speech_start_ms' in turn_detection
+                and turn_detection.get('interrupt_response', True))
+
+    def reserve_asr_barrier(self, response_id):
+        """Claim pending automatic turns and snapshot their completion events."""
+        pending = list(self.asr_items.values())
+        for item in pending:
+            item['explicit_response'] = True
+        self.turn += 1  # invalidate older automatic response scheduling
+        self.response_asr_wait = (response_id, tuple(item['finished'] for item in pending)) if pending else None
+
     async def begin(self): await self.event('session.created',session=self.config)
     async def _cancel_locked(self,reason='client_cancelled'):
         task=self.task
@@ -537,10 +556,7 @@ class Session:
                         # Only wait for audio committed before this request; later audio
                         # remains a separate turn. An explicit request owns these items'
                         # auto-response scheduling, even if the request is cancelled.
-                        pending=list(self.asr_items.values())
-                        for item in pending: item['explicit_response']=True
-                        self.turn+=1  # invalidate older auto-response scheduling
-                        if pending: self.response_asr_wait=(self.active_response_id,tuple(item['finished'] for item in pending))
+                        self.reserve_asr_barrier(self.active_response_id)
                     self.task=asyncio.create_task(self.respond(cfg))
                     await asyncio.sleep(0)
                     return
@@ -628,7 +644,6 @@ class Session:
                     tr.setdefault('model',self.p['stt'])
                     self.validate_stt_model(tr['model'])
                 if isinstance(tr,dict) and 'language' in tr:
-                    import re
                     lang=tr['language']
                     if lang is None or lang=='': tr.pop('language')
                     elif not isinstance(lang,str) or not re.fullmatch(r'[a-z]{2}',lang): raise ValueError('Invalid STT language (use ISO 639-1 or empty)')
@@ -636,7 +651,7 @@ class Session:
                 if td is not None:
                     if not isinstance(td,dict) or td.get('type')!='server_vad': raise ValueError('Only server_vad or null is supported')
                     if any(type(td[k]) is not bool for k in ('create_response','interrupt_response') if k in td): raise ValueError('Invalid VAD boolean settings')
-                    if not 0<float(td.get('threshold',.5))<1 or not 100<=int(td.get('silence_duration_ms',400))<=3000 or not 0<=int(td.get('prefix_padding_ms',300))<=1000 or not 32<=int(td.get('speech_start_ms',self.p.get('speech_start_ms',160)))<=1000: raise ValueError('Invalid VAD settings')
+                    if not 0<float(td.get('threshold',.5))<1 or not 100<=int(td.get('silence_duration_ms',400))<=3000 or not 0<=int(td.get('prefix_padding_ms',300))<=1000 or not 32<=self.speech_start_ms(td)<=1000: raise ValueError('Invalid VAD settings')
                 self.validate_tools(new)
                 self.voiced=0; self.config=new; await self.event('session.updated',session=new)
             elif t=='input_audio_buffer.append': await self.audio(base64.b64decode(e['audio'],validate=True))
@@ -738,7 +753,7 @@ class Session:
             frame=bytes(self.pending[:1536]); del self.pending[:1536]; self.clock+=32
             prob=await asyncio.to_thread(self.vad.probability,frame); self.buffer.extend(frame)
             if not self.active:
-                required=((int(td.get('speech_start_ms',self.p.get('speech_start_ms',160)))+31)//32)*32
+                required=((self.speech_start_ms(td)+31)//32)*32
                 limit=(int(td.get('prefix_padding_ms',300))+required)*48
                 if len(self.buffer)>limit: del self.buffer[:-limit]
                 self.voiced=self.voiced+32 if prob>=float(td.get('threshold',.5)) else 0
@@ -748,7 +763,7 @@ class Session:
                     await self.event('input_audio_buffer.speech_started',audio_start_ms=self.start,item_id=self.item)
                     # Standard GA semantics: confirmed VAD onset cancels the default response.
                     # Explicit legacy speech_start_ms retains ASR-confirmed interruption.
-                    if self.p['llm'] and td.get('interrupt_response',True) and 'speech_start_ms' not in td:
+                    if self.p['llm'] and td.get('interrupt_response',True) and not self.legacy_interruption(td):
                         self.speech_epoch+=1; self.turn+=1
                         await self.cancel('turn_detected')
                         self.pending_client_calls.clear()
@@ -779,7 +794,7 @@ class Session:
         self.asr_items[item]={'item':obj,'recognition':None,'transcription':copy.deepcopy(self.config['audio']['input'].get('transcription')) or {},
                               'speech_epoch':self.speech_epoch, 'finished':asyncio.Event(), 'explicit_response':False,
                               'notify_transcription':self.config['audio']['input'].get('transcription') is not None,
-                              'legacy_interrupt':td is not None and 'speech_start_ms' in td and td.get('interrupt_response',True)}
+                              'legacy_interrupt':self.legacy_interruption(td)}
         self.history.append({'id':item,'role':'user','content':None,'_pending_asr':True})
         await self.event('conversation.item.added',item=copy.deepcopy(obj),previous_item_id=previous)
     async def finish_transcription(self,item,text=None,error=None,discard=False):
