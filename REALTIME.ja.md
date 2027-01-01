@@ -1,4 +1,4 @@
-# Realtime・Voices 利用ガイド（v1.6.0-rc1）
+# Realtime・Voices 利用ガイド（v1.6.0）
 
 [README](README.ja.md) | [English](REALTIME.md)
 
