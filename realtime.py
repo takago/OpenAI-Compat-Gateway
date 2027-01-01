@@ -601,7 +601,11 @@ class Session:
                     if new['output_modalities'] not in (['audio'],['text']): raise ValueError('Unsupported output_modalities')
                 tr=new['audio']['input'].get('transcription')
                 if tr is not None and not isinstance(tr,dict): raise ValueError('Invalid transcription settings')
+                if tr is None and not self.p['llm']: raise ValueError('Transcription cannot be disabled in a transcription-only session')
                 if isinstance(tr,dict):
+                    unsupported=set(tr)-{'model','language','prompt'}
+                    if unsupported: raise ValueError('Unsupported transcription settings: '+', '.join(sorted(unsupported)))
+                    if tr.get('prompt') is not None and not isinstance(tr['prompt'],str): raise ValueError('Invalid transcription prompt')
                     tr.setdefault('model',self.p['stt'])
                     self.validate_stt_model(tr['model'])
                 if isinstance(tr,dict) and 'language' in tr:
@@ -756,6 +760,7 @@ class Session:
         td=self.config['audio']['input'].get('turn_detection')
         self.asr_items[item]={'item':obj,'recognition':None,'transcription':copy.deepcopy(self.config['audio']['input'].get('transcription')) or {},
                               'speech_epoch':self.speech_epoch,
+                              'notify_transcription':self.config['audio']['input'].get('transcription') is not None,
                               'legacy_interrupt':td is not None and 'speech_start_ms' in td and td.get('interrupt_response',True)}
         self.history.append({'id':item,'role':'user','content':None,'_pending_asr':True})
         await self.event('conversation.item.added',item=copy.deepcopy(obj),previous_item_id=previous)
@@ -763,7 +768,7 @@ class Session:
         # Caller holds asr_lock. Claim the terminal state exactly once.
         pending=self.asr_items.pop(item,None)
         if pending is None: return False
-        obj=pending['item']; obj['content'][0]['transcript']=text
+        obj=pending['item']; obj['content'][0]['transcript']=text if pending['notify_transcription'] else None
         if text:
             for entry in self.history:
                 if entry['id']==item:
@@ -771,10 +776,13 @@ class Session:
         else:
             self.history=[h for h in self.history if h['id']!=item]
         await self.event('conversation.item.done',item=obj)
-        if error is None:
-            await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
-        else:
-            await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error=error)
+        if pending['notify_transcription']:
+            if error is None:
+                await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
+            else:
+                await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error=error)
+        elif error is not None and error.get('code')!='transcription_cancelled':
+            await self.response_error('Internal audio recognition failed')
         if discard or not text: await self.event('conversation.item.deleted',item_id=item)
         return True
     def upstream(self,model,ep):

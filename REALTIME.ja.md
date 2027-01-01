@@ -42,7 +42,7 @@ sudo systemctl restart openai-compat-gateway
 
 APIキーの「WS /v1/realtime」を有効にし，利用する公開RealtimeモデルIDを許可します．仮想モデルへのアクセス許可によって，管理者が構成したSTT・LLM・TTSをそのセッションから呼び出せます．個々のバックエンドへの直接アクセス権を追加する必要はありません．既存の全モデル・全エンドポイント許可キーは新しい仮想モデルにもアクセスできます．
 
-`session.update` の `session.audio.input.transcription.model` で別の公開STTモデルIDを選択できます．初期値はプロファイルのSTTです．省略した更新では現在値を維持し，既定モデルに戻すにはプロファイルのSTT IDを明示します．別のSTTには同じAPIキーのモデル許可一覧（または `*`）にそのIDが必要です．Realtimeの内部呼出しなのでREST文字起こし権限は不要です．未公開・無効・非STT・未許可モデルは拒否し，セッション設定を変更しません．コミット済み音声のモデル・言語・promptはコミット時の設定を維持し，認識実行時にも別STTの権限を確認します．`transcription: null` は従来どおり内部STTを無効化せず既定STTで処理します．
+`session.update` の `session.audio.input.transcription.model` で別の公開STTモデルIDを選択できます．初期値はプロファイルのSTTです．省略した更新では現在値を維持し，既定モデルに戻すにはプロファイルのSTT IDを明示します．別のSTTには同じAPIキーのモデル許可一覧（または `*`）にそのIDが必要です．Realtimeの内部呼出しなのでREST文字起こし権限は不要です．未公開・無効・非STT・未許可モデルは拒否し，セッション設定を変更しません．コミット済み音声のモデル・言語・promptはコミット時の設定を維持し，認識実行時にも別STTの権限を確認します．`transcription: null` はクライアント向け文字起こし通知を無効にしますが，内部STTは既定STTで処理します．ASR専用プロファイルではnullを拒否します．対応する項目は `model`，`language`，`prompt` です．`languages` や `keywords` など未対応項目は黙って無視せずエラーを返します．
 
 ## WebSocket 接続
 
@@ -58,18 +58,18 @@ ASR専用は `?intent=transcription` で接続できます（許可済みASR専�
 
 ## 音声認識の状態遷移
 
-受理したマイク音声のcommitごとに，同一item_idの `input_audio_buffer.committed` と `conversation.item.added` を通知します．認識待ちの項目はLLM入力から除外し，認識終了時に `conversation.item.done` と次の終了イベントを1回通知します．
+受理したマイク音声のcommitごとに，同一item_idの `input_audio_buffer.committed` と `conversation.item.added` を通知します．認識待ちの項目はLLM入力から除外し，認識終了時に `conversation.item.done` を通知し，クライアント向け文字起こしが有効なら次の終了イベントを1回通知します．
 
 | 認識結果 | 終了イベント | 履歴・自動応答 |
 |---|---|---|
 | 有効な文字列 | `conversation.item.input_audio_transcription.completed` | 履歴に保持．VADのcreate_responseに従う |
-| 空文字列・空白のみ（従来互換のnullも含む） | `conversation.item.input_audio_transcription.completed`（transcriptは空文字列） | 続けてconversation.item.deleted．自動応答・既存応答の中断なし |
+| 空文字列・空白のみ（従来互換のnullも含む） | `conversation.item.input_audio_transcription.completed`（transcriptは空文字列） | 続けてconversation.item.deleted．自動応答なし．すでに発話開始で行った割り込みは取り消さない |
 | STT失敗 | `conversation.item.input_audio_transcription.failed` | 項目を削除．自動応答なし |
 | 認識待ち項目の削除 | `conversation.item.input_audio_transcription.failed`（code: transcription_cancelled） | 項目を削除．遅延認識結果は無視 |
 
 クライアントはitem_idとcontent_indexで対応付けてください．`input_audio_buffer.clear` は未コミット音声のみを破棄し，`input_audio_buffer.cleared` を通知します．コミット済み認識は取り消しません．`response.cancel` は応答生成の中断であり，STTの中断ではありません．切断時は認識中・待機中の処理を終了しますが，切断済みクライアントへの終了通知はできません．受理できないcommitはerrorを返し，認識終了イベントは発行しません．`create_response=false` または手動commitの場合はクライアントから `response.create` を送信できます．通常会話の明示的応答は認識待ち処理の終了を待ちます．空認識後でも明示的な能動応答要求は有効です．
 
-互換性上の制限：空認識・失敗時の自動削除，取消エラーコード，認識の直列処理，通常応答が認識終了を待つ動作はGateway独自の方針です．通常会話のresponse.createを認識中に送ると受信ループが待機するため，後続イベントの処理が遅れることがあります．認識中の項目を取り消したい場合は先に削除を要求してください．部分認識，ASRのlogprobs・usage，マイク音声項目の再取得，semantic VAD，ネイティブ音声モデルは未対応です．transcriptionをnullにしてもマイクSTTは必要です（録音済み音声の直接入力は別機能）．応答usage・rate limit通知の生成は行いません．会話項目の通知はGAのadded/doneを使用し，旧createdイベントを重複発行しません．モデル生成項目はresponse.output_item.added/doneを通知しますが，公式APIが定義する通常会話向けの追加のconversation.item.added/done通知は未実装です．VADの割り込みは誤検知を避けるため有効な認識の確定まで遅延させます．idle_timeout_msは未実装です．公式APIへの完全準拠ではありません．
+互換性上の制限：空認識・失敗時の自動削除，取消エラーコード，認識の直列処理，通常応答が認識終了を待つ動作はGateway独自の方針です．通常会話のresponse.createを認識中に送ると受信ループが待機するため，後続イベントの処理が遅れることがあります．認識中の項目を取り消したい場合は先に削除を要求してください．部分認識，ASRのlogprobs・usage，マイク音声項目の再取得，semantic VAD，ネイティブ音声モデルは未対応です．transcriptionをnullにしても内部マイクSTTは必要ですが，クライアントへの文字起こしイベントおよび会話項目内の認識文字列は通知しません（録音済み音声の直接入力は別機能）．応答usage・rate limit通知の生成は行いません．会話項目の通知はGAのadded/doneを使用し，旧createdイベントを重複発行しません．モデル生成項目はresponse.output_item.added/doneを通知しますが，公式APIが定義する通常会話向けの追加のconversation.item.added/done通知は未実装です．標準VADでは発話開始確定時に割り込みます．旧クライアントがspeech_start_msを明示した場合のみ文字起こし確定まで遅延します．idle_timeout_msは未実装です．公式APIへの完全準拠ではありません．
 
 ## 制約・検証範囲
 
@@ -87,7 +87,7 @@ Silero VAD： https://github.com/snakers4/silero-vad
 
 管理画面の API Test タブから Realtime を選びます（`/admin/realtime-test` で単独表示も可能）．登録済みのモデル・音声を選び「会話開始」を押してください．APIキーは不要です．HTTPS とマイク権限が必要です．Chrome / Edge を推奨します．マイク・スピーカーの選択はブラウザの対応状況に依存します．
 
-AEC・ノイズ抑制・自動ゲインはブラウザ標準機能を使用し，既定で有効です．マイク入力は AudioWorklet で24 kHz PCM16に変換し，応答PCMはWeb Audioで再生します．発話による割り込み時は再生キューを破棄します．再生位置に応じた正確な履歴復元は未対応です．AECの実際の効果はブラウザ・音響環境に依存します．
+AEC・ノイズ抑制・自動ゲインはブラウザ標準機能を使用し，既定で有効です．マイク入力は AudioWorklet で24 kHz PCM16に変換し，応答PCMはWeb Audioで再生します．発話による割り込み時は再生キューを破棄します．再生済み時間の推定値で標準の `conversation.item.truncate` を送ります．正確な音声デバイスの再生位置や単語単位の履歴復元は未対応です．AECの実際の効果はブラウザ・音響環境に依存します．
 
 ブラウザの WebSocket API は Authorization ヘッダを設定できないため，管理画面専用の `/admin/realtime-test/ws` を使用します．管理者セッションとCSRFを検証し，通常の `/v1/realtime` と同じエンジンを使用します．公開APIでは引き続き統合キーが必要です．リバースプロキシでこのパスの WebSocket Upgrade も許可してください．公開APIの仕様は変更していません．
 
