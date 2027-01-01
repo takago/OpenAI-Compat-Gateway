@@ -484,9 +484,9 @@ class Session:
         self.app=app; self.store=store; self.upstream_key=upstream_key; self.p=p; self.send=send; self.vad_factory=vad_factory
         self.vad=None; self.pending=bytearray(); self.buffer=bytearray(); self.active=False; self.voiced=0; self.quiet=0; self.clock=0; self.start=0; self.item=None
         self.mcp_call_ids=set(); self.pending_client_calls=set(); self.mcp_authorize=lambda: True; self.stt_authorize=lambda model: False; self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
-        self.asr_items={}; self.asr_jobs=set(); self.asr_lock=asyncio.Lock()
+        self.asr_items={}; self.asr_jobs=set(); self.asr_lock=asyncio.Lock(); self.speech_epoch=0
         self.independent={}; self.cancel_reason='client_cancelled'; self.active_response_id=None; self.audio_items={}; self.parent=None; self.conversation_id=uid('conv')
-        self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt'],**({'language':p['stt_language']} if p.get('stt_language') else {})},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'speech_start_ms':p.get('speech_start_ms',160),'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
+        self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt'],**({'language':p['stt_language']} if p.get('stt_language') else {})},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
         if not p['llm']: self.config.pop('output_modalities'); self.config.pop('instructions'); self.config['audio'].pop('output')
     def trace(self, direction, kind, data=None):
         if not self.debug or kind in ('input_audio_buffer.append','response.output_audio.delta','response.output_audio_transcript.delta','response.output_text.delta','response.function_call_arguments.delta','response.mcp_call_arguments.delta'): return
@@ -611,8 +611,9 @@ class Session:
                     elif not isinstance(lang,str) or not re.fullmatch(r'[a-z]{2}',lang): raise ValueError('Invalid STT language (use ISO 639-1 or empty)')
                 td=new['audio']['input'].get('turn_detection')
                 if td is not None:
-                    if td.get('type')!='server_vad': raise ValueError('Only server_vad or null is supported')
-                    if not 0<float(td.get('threshold',.5))<1 or not 100<=int(td.get('silence_duration_ms',400))<=3000 or not 0<=int(td.get('prefix_padding_ms',300))<=1000 or not 32<=int(td.get('speech_start_ms',160))<=1000: raise ValueError('Invalid VAD settings')
+                    if not isinstance(td,dict) or td.get('type')!='server_vad': raise ValueError('Only server_vad or null is supported')
+                    if any(type(td[k]) is not bool for k in ('create_response','interrupt_response') if k in td): raise ValueError('Invalid VAD boolean settings')
+                    if not 0<float(td.get('threshold',.5))<1 or not 100<=int(td.get('silence_duration_ms',400))<=3000 or not 0<=int(td.get('prefix_padding_ms',300))<=1000 or not 32<=int(td.get('speech_start_ms',self.p.get('speech_start_ms',160)))<=1000: raise ValueError('Invalid VAD settings')
                 self.validate_tools(new)
                 self.voiced=0; self.config=new; await self.event('session.updated',session=new)
             elif t=='input_audio_buffer.append': await self.audio(base64.b64decode(e['audio'],validate=True))
@@ -715,7 +716,7 @@ class Session:
             frame=bytes(self.pending[:1536]); del self.pending[:1536]; self.clock+=32
             prob=await asyncio.to_thread(self.vad.probability,frame); self.buffer.extend(frame)
             if not self.active:
-                required=((int(td.get('speech_start_ms',160))+31)//32)*32
+                required=((int(td.get('speech_start_ms',self.p.get('speech_start_ms',160)))+31)//32)*32
                 limit=(int(td.get('prefix_padding_ms',300))+required)*48
                 if len(self.buffer)>limit: del self.buffer[:-limit]
                 self.voiced=self.voiced+32 if prob>=float(td.get('threshold',.5)) else 0
@@ -723,6 +724,12 @@ class Session:
                     self.trace('STATE','vad_start_confirmed',{'duration_ms':self.voiced,'probability':round(float(prob),3)})
                     self.active=True; self.quiet=0; self.item=uid('item'); self.start=max(0,self.clock-len(self.buffer)//48)
                     await self.event('input_audio_buffer.speech_started',audio_start_ms=self.start,item_id=self.item)
+                    # Standard GA semantics: confirmed VAD onset cancels the default response.
+                    # Explicit legacy speech_start_ms retains ASR-confirmed interruption.
+                    if self.p['llm'] and td.get('interrupt_response',True) and 'speech_start_ms' not in td:
+                        self.speech_epoch+=1; self.turn+=1
+                        await self.cancel('turn_detected')
+                        self.pending_client_calls.clear()
             else:
                 self.quiet=self.quiet+32 if prob<float(td.get('threshold',.5))-.1 else 0
                 if self.quiet>=int(td.get('silence_duration_ms',400)) or len(self.buffer)>=48000*120:
@@ -746,7 +753,10 @@ class Session:
         self.asr_task.add_done_callback(self.asr_jobs.discard)
     async def add_transcription(self,item,previous):
         obj={'id':item,'type':'message','role':'user','status':'completed','content':[{'type':'input_audio','transcript':None}]}
-        self.asr_items[item]={'item':obj,'recognition':None,'transcription':copy.deepcopy(self.config['audio']['input'].get('transcription')) or {}}
+        td=self.config['audio']['input'].get('turn_detection')
+        self.asr_items[item]={'item':obj,'recognition':None,'transcription':copy.deepcopy(self.config['audio']['input'].get('transcription')) or {},
+                              'speech_epoch':self.speech_epoch,
+                              'legacy_interrupt':td is not None and 'speech_start_ms' in td and td.get('interrupt_response',True)}
         self.history.append({'id':item,'role':'user','content':None,'_pending_asr':True})
         await self.event('conversation.item.added',item=copy.deepcopy(obj),previous_item_id=previous)
     async def finish_transcription(self,item,text=None,error=None,discard=False):
@@ -794,7 +804,9 @@ class Session:
             if item not in self.asr_items:
                 if asyncio.current_task() in self.asr_jobs: return
                 await self.add_transcription(item,self.history[-1]['id'] if self.history else None)
-            recognition=asyncio.create_task(self.recognize(raw,self.asr_items[item]['transcription']))
+            pending=self.asr_items[item]
+            epoch=pending['speech_epoch']; legacy_interrupt=pending['legacy_interrupt']
+            recognition=asyncio.create_task(self.recognize(raw,pending['transcription']))
             self.asr_items[item]['recognition']=recognition
         try:
             text=await recognition
@@ -814,9 +826,10 @@ class Session:
             if not text:
                 self.trace('STATE','empty_transcription_discarded',{'item_id':item})
                 return
+            # Newer confirmed onset supersedes older auto-generation, not transcription.
+            if epoch!=self.speech_epoch: return
             self.turn+=1; turn=self.turn
-        td=self.config['audio']['input'].get('turn_detection')
-        interrupt=td is not None and td.get('interrupt_response',True)
+        interrupt=legacy_interrupt
         self.trace('STATE','transcription_accepted',{'item_id':item,'transcript_chars':len(text),'interrupt':interrupt})
         try:
             if self.p['llm'] and interrupt:

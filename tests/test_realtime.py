@@ -254,6 +254,7 @@ def test_empty_transcription_preserves_response():
         app=SimpleNamespace(state=SimpleNamespace(client=SimpleNamespace(post=post)))
         s=Session(app,None,None,dict(id='rt',llm='llm',tts='tts',stt='stt',voice='v',threshold=.5,silence_ms=400,prefix_ms=300),send)
         s.upstream=lambda *args: ('http://stt/v1','stt',{})
+        s.config['audio']['input']['turn_detection']['speech_start_ms']=160
         async def respond(cfg=None): await asyncio.Event().wait()
         s.respond=respond
         await s.start_response()

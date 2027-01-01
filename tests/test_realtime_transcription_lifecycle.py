@@ -141,8 +141,9 @@ async def test_response_scheduling_failure_not_asr_failure():
     await s.close()
 
 @pytest.mark.asyncio
-async def test_vad_empty_never_starts_response_or_interrupts():
+async def test_legacy_vad_empty_never_starts_response_or_interrupts():
     events=[]; s=session(events)
+    s.config['audio']['input']['turn_detection']['speech_start_ms']=160
     class Vad:
         def probability(self,frame): return .9 if frame[0] else .1
     s.vad_factory=Vad
