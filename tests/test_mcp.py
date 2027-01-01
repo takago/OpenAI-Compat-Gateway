@@ -333,3 +333,186 @@ async def test_argument_cancel_before_stream_end(tmp_path,monkeypatch):
     obj=events[-1]['response']['output'][0];assert obj['status']=='incomplete'
     types=[e['type'] for e in events]
     assert types.index('response.mcp_call_arguments.delta')<types.index('response.mcp_call_arguments.done')<types.index('response.output_item.done')<types.index('response.done')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode',['text','audio'])
+async def test_offline_mcp_does_not_stop_conversation(tmp_path,monkeypatch,mode,caplog):
+    store,profile,_=registry(tmp_path); events=[]; requests=[]; attempts=[]
+    async def offline(server):
+        attempts.append(server['id']); raise httpx.ConnectError('private-token-not-for-logs')
+    monkeypatch.setattr(mcp_client,'list_tools',offline)
+    def upstream(req):
+        if req.url.path.endswith('/audio/speech'):
+            return httpx.Response(200,content=b'\0\0'*240)
+        body=json.loads(req.content); requests.append(body)
+        assert 'tools' not in body and 'tool_choice' not in body
+        assert any('demo' in m['content'] and 'temporarily unavailable' in m['content'] for m in body['messages'] if m['role']=='system')
+        return stream({'content':'こんにちは．'})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        s=make_session(client,store,profile,events); s.config['output_modalities']=[mode]
+        await s.respond(); await s.respond()
+    assert len(requests)==2 and attempts==['demo']
+    assert [e['response']['status'] for e in events if e['type']=='response.done']==['completed','completed']
+    assert len([e for e in events if e['type']=='mcp_list_tools.failed' and e['server_label']=='demo'])==2
+    assert any(e['type']==('response.output_audio.delta' if mode=='audio' else 'response.output_text.delta') for e in events)
+    assert 'private-token-not-for-logs' not in caplog.text+json.dumps(events)
+    assert 'stage=discovery' in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_parallel_discovery_keeps_healthy_and_client_tools(tmp_path,monkeypatch):
+    import realtime_tools
+    store,profile,server=registry(tmp_path); events=[]; requests=[]; entered=set(); cancelled=set()
+    with store.db() as db:
+        for sid in ('offline','slow'):
+            db.execute('INSERT INTO mcp_servers VALUES (?,?)',(sid,json.dumps({**server,'id':sid})))
+        profile['mcp_servers']=['demo','offline','slow']
+        db.execute('UPDATE audio_profiles SET data=? WHERE id=?',(json.dumps(profile),profile['id']))
+    monkeypatch.setattr(realtime_tools,'DISCOVERY_TIMEOUT',.05)
+    ready=asyncio.Event()
+    async def list_tools(s):
+        sid=s['id']; entered.add(sid)
+        if len(entered)==3: ready.set()
+        # Healthy discovery can finish only if all three probes start together.
+        await ready.wait()
+        if sid=='demo': return [TOOL]
+        try: await asyncio.sleep(60)
+        finally: cancelled.add(sid)
+    monkeypatch.setattr(mcp_client,'list_tools',list_tools)
+    async def call_tool(s,name,args): return '{"isError":false}',False
+    monkeypatch.setattr(mcp_client,'call_tool',call_tool)
+    def upstream(req):
+        body=json.loads(req.content); requests.append(body)
+        assert {t['function']['name'] for t in body['tools']}=={'lookup','demo__echo'}
+        if len(requests)==1: return stream(call(cid='server_call'),call(name='lookup',idx=1,cid='client_call'))
+        return stream({'content':'done'})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        s=make_session(client,store,profile,events)
+        s.config['tools']=[{'type':'function','name':'lookup','parameters':SCHEMA}]
+        await s.handle({'type':'response.create'}); await s.task
+        assert s.pending_client_calls=={'client_call'}
+        await s.handle({'type':'conversation.item.create','item':{'type':'function_call_output','call_id':'client_call','output':'client result'}})
+        await s.handle({'type':'response.create'}); await s.task
+    assert entered=={'demo','offline','slow'} and cancelled=={'offline','slow'}
+    assert {e['server_label'] for e in events if e['type']=='mcp_list_tools.failed'}=={'offline','slow'}
+    assert len(requests)==2 and events[-1]['response']['status']=='completed'
+
+
+@pytest.mark.asyncio
+async def test_mcp_recovers_after_cooldown_and_setting_change(tmp_path,monkeypatch):
+    import realtime_tools
+    store,profile,server=registry(tmp_path); session=SimpleNamespace(); attempts=[]; offline=True
+    async def discover(s):
+        attempts.append(s)
+        if offline: raise httpx.ConnectError('offline')
+        return [TOOL]
+    monkeypatch.setattr(mcp_client,'list_tools',discover)
+    with pytest.raises(realtime_tools.MCPUnavailable): await realtime_tools.cached_tools(session,server)
+    with pytest.raises(realtime_tools.MCPUnavailable): await realtime_tools.cached_tools(session,server)
+    assert len(attempts)==1
+    offline=False
+    changed={**server,'timeout':5}
+    assert await realtime_tools.cached_tools(session,changed)==[TOOL]
+    # The original fingerprint stays in cooldown until its expiry.
+    entry=session._mcp_failures[server['id']]
+    session._mcp_failures[server['id']]=(0,*entry[1:])
+    assert await realtime_tools.cached_tools(session,server)==[TOOL]
+    assert len(attempts)==3
+
+
+@pytest.mark.asyncio
+async def test_execution_connection_failure_invalidates_cache(tmp_path,monkeypatch):
+    store,profile,_=registry(tmp_path); events=[]; requests=[]; attempts=[]
+    async def discover(s): return [TOOL]
+    async def failed(s,name,args):
+        attempts.append(args); raise httpx.ConnectError('offline')
+    monkeypatch.setattr(mcp_client,'list_tools',discover)
+    monkeypatch.setattr(mcp_client,'call_tool',failed)
+    def upstream(req):
+        body=json.loads(req.content); requests.append(body)
+        if len(requests)==1: return stream(call())
+        if len(requests)==2:
+            assert 'execution may have occurred' in body['messages'][-1]['content']
+            return stream(call(value='different',cid='second'))
+        if len(requests)==3:
+            assert 'temporarily unavailable' in body['messages'][-1]['content']
+        else:
+            assert 'tools' not in body
+        return stream({'content':'unavailable'})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        s=make_session(client,store,profile,events)
+        await s.respond(); await s.respond()
+    assert len(attempts)==1 and len(requests)==4
+    assert [e['response']['status'] for e in events if e['type']=='response.done']==['completed','completed']
+    assert 'demo' not in s._mcp_discovery_cache
+
+
+@pytest.mark.asyncio
+async def test_explicit_unavailable_tool_choice_reports_failure(tmp_path,monkeypatch):
+    store,profile,_=registry(tmp_path); events=[]
+    async def discover(s): raise httpx.ConnectError('offline')
+    monkeypatch.setattr(mcp_client,'list_tools',discover)
+    def upstream(req): pytest.fail('Explicit tool choice must not silently fall back')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        s=make_session(client,store,profile,events)
+        s.config['tool_choice']={'type':'mcp','server_label':'demo','name':'echo'}
+        await s.respond()
+    assert events[-1]['response']['status']=='failed'
+    assert 'Selected MCP tool is unavailable' in events[-1]['response']['status_details']['error']['message']
+
+
+@pytest.mark.asyncio
+async def test_cancel_discovery_does_not_mark_server_failed(tmp_path,monkeypatch):
+    store,profile,_=registry(tmp_path); events=[]; entered=asyncio.Event(); stopped=asyncio.Event()
+    async def discover(s):
+        entered.set()
+        try: await asyncio.sleep(60)
+        finally: stopped.set()
+    monkeypatch.setattr(mcp_client,'list_tools',discover)
+    def upstream(req): pytest.fail('Cancelled discovery must not start LLM')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        s=make_session(client,store,profile,events)
+        await s.start_response(); await asyncio.wait_for(entered.wait(),1); await s.cancel()
+    assert stopped.is_set() and not s._mcp_failures
+    assert events[-1]['response']['status']=='cancelled'
+
+
+@pytest.mark.asyncio
+async def test_recovered_mcp_is_available_in_same_conversation(tmp_path,monkeypatch):
+    store,profile,_=registry(tmp_path); events=[]; requests=[]; offline=True; executed=[]
+    async def discover(s):
+        if offline: raise httpx.ConnectError('offline')
+        return [TOOL]
+    async def execute(s,name,args):
+        executed.append(name); return '{"isError":false}',False
+    monkeypatch.setattr(mcp_client,'list_tools',discover)
+    monkeypatch.setattr(mcp_client,'call_tool',execute)
+    def upstream(req):
+        body=json.loads(req.content); requests.append(body)
+        if len(requests)==1:
+            assert 'tools' not in body; return stream({'content':'hello'})
+        assert [t['function']['name'] for t in body['tools']]==['demo__echo']
+        assert not any('temporarily unavailable' in (m['content'] or '') for m in body['messages'] if m['role']=='system')
+        return stream(call()) if len(requests)==2 else stream({'content':'recovered'})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        s=make_session(client,store,profile,events)
+        await s.respond()
+        offline=False
+        s._mcp_failures['demo']=(0,*s._mcp_failures['demo'][1:])
+        await s.respond()
+    assert executed==['echo'] and len(requests)==3
+    assert [e['response']['status'] for e in events if e['type']=='response.done']==['completed','completed']
+
+
+@pytest.mark.asyncio
+async def test_discovery_does_not_bypass_revoked_authorization(tmp_path,monkeypatch):
+    store,profile,_=registry(tmp_path); events=[]
+    async def discover(server):
+        s.mcp_authorize=lambda:False
+        raise httpx.ConnectError('offline')
+    monkeypatch.setattr(mcp_client,'list_tools',discover)
+    def upstream(req): pytest.fail('Revoked authorization must not start LLM')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        s=make_session(client,store,profile,events); await s.respond()
+    assert events[-1]['response']['status']=='failed'

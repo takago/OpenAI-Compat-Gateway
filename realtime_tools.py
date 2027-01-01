@@ -1,5 +1,7 @@
 """Map registered MCP tools to upstream Chat Completions functions."""
+import asyncio
 import copy
+import logging
 import time
 import hashlib
 import json
@@ -32,30 +34,82 @@ def configured_servers(store, profile, cfg):
 
 # Short-lived, session-local schema cache. Never cache permissions or results.
 DISCOVERY_TTL = 30.0
+DISCOVERY_TIMEOUT = 3.0
+FAILURE_COOLDOWN = 30.0
+LOG = logging.getLogger('compat_gateway.realtime.mcp')
+
+
+class MCPUnavailable(Exception):
+    """A temporarily unavailable external server (not an authorization error)."""
+
+
+def _state(session, attr):
+    owner = getattr(session, 'parent', None) or session
+    state = getattr(owner, attr, None)
+    if state is None:
+        state = {}
+        setattr(owner, attr, state)
+    return state
+
+
+def _fingerprint(server):
+    return hashlib.sha256(json.dumps(server, sort_keys=True).encode()).digest()
+
+
+def _cooling_down(session, server):
+    failures = _state(session, '_mcp_failures')
+    now = time.monotonic()
+    for key, entry in list(failures.items()):
+        if entry[0] <= now:
+            del failures[key]
+    entry = failures.get(server['id'])
+    return bool(entry and entry[1] == _fingerprint(server))
+
+
+def _mark_failure(session, server, stage, exc):
+    sid = server['id']
+    fingerprint = _fingerprint(server)
+    cache = _state(session, '_mcp_discovery_cache')
+    if sid in cache and cache[sid][1] == fingerprint:
+        cache.pop(sid, None)
+    failures = _state(session, '_mcp_failures')
+    if len(failures) >= 32 and sid not in failures:
+        failures.pop(next(iter(failures)))
+    failures[sid] = (time.monotonic() + FAILURE_COOLDOWN, fingerprint)
+    # Exception strings/tracebacks can contain endpoint credentials or tool data.
+    LOG.warning('MCP server=%s stage=%s failure=%s cooldown=%ss',
+                sid, stage, type(exc).__name__, FAILURE_COOLDOWN)
+
 
 
 async def cached_tools(session, server):
-    cache = getattr(session, '_mcp_discovery_cache', None)
-    if cache is None:
-        cache = session._mcp_discovery_cache = {}
+    if _cooling_down(session, server):
+        raise MCPUnavailable('MCP server is temporarily unavailable')
+    cache = _state(session, '_mcp_discovery_cache')
     now = time.monotonic()
     for key, entry in list(cache.items()):
         if entry[0] <= now:
             del cache[key]
-    fingerprint = hashlib.sha256(json.dumps(server, sort_keys=True).encode()).digest()
+    fingerprint = _fingerprint(server)
     key = server['id']
     entry = cache.get(key)
     if entry and entry[1] == fingerprint:
         return copy.deepcopy(entry[2])
     cache.pop(key, None)
-    tools = await mcp_client.list_tools(server)
+    try:
+        # Bound the entire discovery, including the SDK initialization/cleanup.
+        async with asyncio.timeout(min(server['timeout'], DISCOVERY_TIMEOUT)):
+            tools = await mcp_client.list_tools(server)
+    except Exception as exc:
+        _mark_failure(session, server, 'discovery', exc)
+        raise MCPUnavailable('MCP tool discovery failed') from None
     if len(cache) >= 32:
         cache.pop(next(iter(cache)))
     cache[key] = (time.monotonic() + DISCOVERY_TTL, fingerprint, copy.deepcopy(tools))
     return tools
 
 
-async def discover(session,cfg,functions):
+async def discover(session,cfg,functions,unavailable=None):
     mapping={}; names={t['function']['name'] for t in functions}
     from realtime import get_profile
     if not session.mcp_authorize(): raise ValueError('Realtime authorization expired')
@@ -89,32 +143,55 @@ async def discover(session,cfg,functions):
         await session.event('conversation.item.added',item=item)
         await session.event('conversation.item.done',item=item)
         await session.event('mcp_list_tools.completed',item_id=iid)
-    for server,allowed in configured_servers(session.store,profile,cfg):
-        sid=server['id']; iid='item_'+uuid.uuid4().hex
-        if not session.mcp_authorize(): raise ValueError('Realtime authorization expired')
+    # Validate selections before network I/O. Configuration and authorization
+    # errors are not treated as connectivity failures.
+    selected = configured_servers(session.store,profile,cfg)
+    requests = [(server, allowed, 'item_'+uuid.uuid4().hex) for server,allowed in selected]
+    for server,allowed,iid in requests:
         await session.event('mcp_list_tools.in_progress',item_id=iid)
+
+    async def fetch(server):
         try:
-            tools=await cached_tools(session,server)
-            visible=[]
+            return await cached_tools(session,server)
+        except MCPUnavailable:
+            return None
+
+    # All selected servers are probed concurrently. A stopped server cannot
+    # multiply the response delay by the number of registered servers.
+    results = await asyncio.gather(*(fetch(server) for server,_,_ in requests))
+    if not session.mcp_authorize(): raise ValueError('Realtime authorization expired')
+    for (server,allowed,iid),tools in zip(requests,results):
+        sid=server['id']
+        try:
+            if tools is None: raise MCPUnavailable('MCP tool discovery failed')
+            # Stage the entire server's tools before adding any of them. A
+            # malformed schema/alias or capacity failure cannot leak a partial list.
+            visible=[]; staged={}; staged_functions=[]
             for t in tools:
                 name=t['name']
                 if not mcp_client.permits(server,name) or (allowed is not None and name not in allowed): continue
                 alias=re.sub(r'[^A-Za-z0-9_-]','_',sid+'__'+name)
-                if len(alias)>64 or alias in names:
+                if len(alias)>64 or alias in names or alias in staged:
                     alias=alias[:45]+'_'+hashlib.sha256((sid+'\0'+name).encode()).hexdigest()[:18]
-                if alias in names: raise ValueError('Duplicate tool alias')
-                if len(mapping)>=128: raise ValueError('Too many MCP tools across servers')
-                names.add(alias); mapping[alias]=(server,name,t['input_schema'])
+                if alias in names or alias in staged: raise ValueError('Duplicate tool alias')
+                if len(mapping)+len(staged)>=128: raise ValueError('Too many MCP tools across servers')
+                staged[alias]=(server,name,t['input_schema'])
                 visible.append(t)
-                functions.append({'type':'function','function':{'name':alias,'description':t['description'],'parameters':t['input_schema']}})
-            item={'id':iid,'type':'mcp_list_tools','server_label':sid,'tools':visible}
-            await session.event('conversation.item.added',item=item)
-            await session.event('conversation.item.done',item=item)
-            await session.event('mcp_list_tools.completed',item_id=iid)
-        except Exception:
-            # Fail closed rather than silently answering without expected tools.
-            await session.event('mcp_list_tools.failed',item_id=iid)
-            raise
+                staged_functions.append({'type':'function','function':{'name':alias,'description':t['description'],'parameters':t['input_schema']}})
+        except Exception as exc:
+            if not isinstance(exc, MCPUnavailable):
+                # Mapping depends on this response's tool set and capacity;
+                # do not mark a reachable server offline for such a failure.
+                LOG.warning('MCP server=%s stage=tool_mapping failure=%s',sid,type(exc).__name__)
+            if unavailable is not None: unavailable.append(sid)
+            # server_label is a Gateway diagnostic extension to the GA event.
+            await session.event('mcp_list_tools.failed',item_id=iid,server_label=sid)
+            continue
+        names.update(staged); mapping.update(staged); functions.extend(staged_functions)
+        item={'id':iid,'type':'mcp_list_tools','server_label':sid,'tools':visible}
+        await session.event('conversation.item.added',item=item)
+        await session.event('conversation.item.done',item=item)
+        await session.event('mcp_list_tools.completed',item_id=iid)
     return mapping
 
 
@@ -146,6 +223,12 @@ async def execute(session, target, arguments):
         validator=jsonschema.validators.validator_for(schema)
         validator.check_schema(schema)
         validator(schema,registry=Registry()).validate(args)
-        return await mcp_client.call_tool(current,name,args)
+        if _cooling_down(session,current):
+            return json.dumps({'isError':True,'error':'MCP server temporarily unavailable; do not retry automatically'}),True
+        try:
+            return await mcp_client.call_tool(current,name,args)
+        except Exception as exc:
+            _mark_failure(session,current,'execution',exc)
+            raise
     except Exception:
         return json.dumps({'isError':True,'error':('Built-in tool failed or not permitted' if server.get('provider')=='builtin' else 'MCP call failed or not permitted; execution may have occurred')+'; do not retry automatically'}),True

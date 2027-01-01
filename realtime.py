@@ -111,6 +111,7 @@ async def check_upstream(response, stage, body=None, response_id=None):
 
 def response_failure(exc, fallback):
     # asyncio.TaskGroup wraps worker exceptions in ExceptionGroup.
+    if isinstance(exc, realtime_tools.MCPUnavailable): return str(exc)
     detail = getattr(exc, 'realtime_upstream_error', None)
     if detail: return detail
     for child in getattr(exc, 'exceptions', ()):
@@ -978,21 +979,27 @@ class Session:
             await self.event('response.created',response=copy.deepcopy(resp))
             url,mid,h=self.upstream(self.p['llm'],'POST /v1/chat/completions')
             tools,choice=self.validate_tools(cfg)
+            unavailable=[]
             if choice!='none' and (self.p.get('mcp_servers') or self.p.get('builtin_tools')):
-                mapping=await realtime_tools.discover(self,cfg,tools)
+                mapping=await realtime_tools.discover(self,cfg,tools,unavailable)
             first_tools=tools
             if isinstance(choice,dict) and choice.get('type')=='mcp':
                 selected={alias for alias,(server,name,_) in mapping.items() if server['id']==choice['server_label'] and (choice.get('name') is None or name==choice['name'])}
-                if not selected: raise ValueError('Selected MCP tool is unavailable or not permitted')
+                if not selected: raise realtime_tools.MCPUnavailable('Selected MCP tool is unavailable or not permitted')
                 if choice.get('name') is not None: choice={'type':'function','function':{'name':next(iter(selected))}}
                 else:
                     first_tools=[t for t in tools if t['function']['name'] in selected]; choice='required'
-            if not tools and choice not in ('auto','none'): raise ValueError('No tools registered')
+            if not tools and choice not in ('auto','none'): raise realtime_tools.MCPUnavailable('Required tool is unavailable; no tools registered')
             for round_no in range(9):
                 iid=uid('item'); text=''; spoken=''; call_stream=ToolCallStream(self,rid,output,first_tools if round_no==0 else tools,mapping); message_started=False; common={}; audio_done=False; transcript_done=False; text_done=False
                 part={'type':kind,**({'transcript':''} if mode=='audio' else {'text':''})}; item={'id':iid,'type':'message','role':'assistant','status':'in_progress','content':[part]}
                 messages=self.response_messages(cfg)
-                if cfg.get('instructions'):messages.insert(0,{'role':'system','content':cfg['instructions']})
+                instructions=cfg.get('instructions','')
+                if unavailable:
+                    instructions += ('\nGateway: These MCP servers are temporarily unavailable: '
+                        + ', '.join(unavailable) + '. Continue normal conversation and use available tools. '
+                        'If the user needs an unavailable tool, explain the limitation; do not claim it was used.')
+                if instructions:messages.insert(0,{'role':'system','content':instructions})
                 body=llm_body(self.p,mid,messages)
                 if tools:body.update(tools=first_tools if round_no==0 else tools,tool_choice=choice if round_no==0 else 'auto')
                 if isinstance(cfg.get('max_output_tokens'),int): body['max_tokens']=cfg['max_output_tokens']
