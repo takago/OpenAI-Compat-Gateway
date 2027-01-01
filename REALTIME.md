@@ -1,4 +1,4 @@
-# Realtime and Voices guide (v1.3.0)
+# Realtime and Voices guide (v1.6.0-rc1)
 
 [README](README.md) | [日本語](REALTIME.ja.md)
 
