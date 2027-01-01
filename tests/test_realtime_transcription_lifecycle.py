@@ -168,9 +168,10 @@ async def test_explicit_response_waits_for_manual_asr():
         async def recognize(raw,transcription=None): await gate.wait(); return 'spoken'
         s.recognize=recognize
         await commit(s)
-        request=asyncio.create_task(s.handle({'type':'response.create'})); await asyncio.sleep(0)
-        assert not requests and not request.done()
-        gate.set(); await asyncio.wait_for(request,1); await s.task
+        await asyncio.wait_for(s.handle({'type':'response.create'}),1)
+        assert not requests and not s.task.done()
+        assert events[-1]['type']=='response.created'
+        gate.set(); await asyncio.wait_for(s.task,1)
         assert requests[0]['messages'][-1]['content']=='spoken'
         await s.close()
 

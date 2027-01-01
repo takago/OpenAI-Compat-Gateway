@@ -484,7 +484,7 @@ class Session:
         self.app=app; self.store=store; self.upstream_key=upstream_key; self.p=p; self.send=send; self.vad_factory=vad_factory
         self.vad=None; self.pending=bytearray(); self.buffer=bytearray(); self.active=False; self.voiced=0; self.quiet=0; self.clock=0; self.start=0; self.item=None
         self.mcp_call_ids=set(); self.pending_client_calls=set(); self.mcp_authorize=lambda: True; self.stt_authorize=lambda model: False; self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
-        self.asr_items={}; self.asr_jobs=set(); self.asr_lock=asyncio.Lock(); self.speech_epoch=0
+        self.asr_items={}; self.asr_jobs=set(); self.asr_lock=asyncio.Lock(); self.speech_epoch=0; self.response_asr_wait=None
         self.independent={}; self.cancel_reason='client_cancelled'; self.active_response_id=None; self.audio_items={}; self.parent=None; self.conversation_id=uid('conv')
         self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt'],**({'language':p['stt_language']} if p.get('stt_language') else {})},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
         if not p['llm']: self.config.pop('output_modalities'); self.config.pop('instructions'); self.config['audio'].pop('output')
@@ -516,10 +516,10 @@ class Session:
             if not self.finishing:
                 self.cancel_reason=reason; task.cancel()
             await asyncio.shield(asyncio.gather(task,return_exceptions=True))
-        self.task=None
+        self.task=None; self.response_asr_wait=None
     async def cancel(self,reason='client_cancelled'):
         async with self.transition: await self._cancel_locked(reason)
-    async def start_response(self,cfg=None,turn=None,interrupt=True):
+    async def start_response(self,cfg=None,turn=None,interrupt=True,wait_for_asr=False):
         while True:
             async with self.transition:
                 if self.closed or (turn is not None and turn!=self.turn): return
@@ -532,15 +532,34 @@ class Session:
                     await self._cancel_locked('turn_detected' if turn is not None else 'client_cancelled')
                     if self.closed or (turn is not None and turn!=self.turn): return
                     cfg=copy.deepcopy(cfg or self.config); self.cancel_reason='client_cancelled'; self.active_response_id=uid('resp'); cfg['_response_id']=self.active_response_id
+                    if wait_for_asr:
+                        # Reserve the response before returning to the socket receive loop.
+                        # Only wait for audio committed before this request; later audio
+                        # remains a separate turn. An explicit request owns these items'
+                        # auto-response scheduling, even if the request is cancelled.
+                        pending=list(self.asr_items.values())
+                        for item in pending: item['explicit_response']=True
+                        self.turn+=1  # invalidate older auto-response scheduling
+                        if pending: self.response_asr_wait=(self.active_response_id,tuple(item['finished'] for item in pending))
                     self.task=asyncio.create_task(self.respond(cfg))
                     await asyncio.sleep(0)
                     return
             await asyncio.shield(asyncio.gather(previous,return_exceptions=True))
+    async def wait_response_asr(self,rid):
+        # Wait inside the response lifecycle, after response.created, never in
+        # handle(). Cancelling the response must not cancel transcription.
+        waiting=self.response_asr_wait
+        if self.parent is not None or waiting is None or waiting[0]!=rid: return
+        try:
+            for finished in waiting[1]: await finished.wait()
+            if self.closed: raise asyncio.CancelledError
+        finally:
+            if self.response_asr_wait is waiting: self.response_asr_wait=None
     async def start_independent(self,cfg):
         # Separate mutable state; only transport, backend clients and authorization are shared.
         if len(self.independent)>=4: raise ValueError('Too many independent responses')
         child=copy.copy(self); child.parent=self; child.history=copy.deepcopy(cfg.pop('_input_history',self.history))
-        child.pending_client_calls=set(); child.mcp_call_ids=set(); child.audio_items={}; child.independent={}; child.finishing=False; child.task=None; child.cancel_reason='client_cancelled'
+        child.pending_client_calls=set(); child.mcp_call_ids=set(); child.audio_items={}; child.independent={}; child.finishing=False; child.task=None; child.response_asr_wait=None; child.cancel_reason='client_cancelled'
         child.active_response_id=rid=cfg.get('_response_id') or uid('resp'); cfg['_response_id']=rid
         async def run():
             try: await child.respond(cfg)
@@ -652,10 +671,9 @@ class Session:
                 if conversation=='none':
                     await self.start_independent(cfg)
                 else:
-                    if self.asr_task and not self.asr_task.done(): await asyncio.shield(self.asr_task)
                     if self.pending_client_calls: raise ValueError('Submit all pending function_call_output items before response.create')
                     if self.task and not self.task.done(): raise ValueError('A response is already active in the default conversation')
-                    await self.start_response(cfg)
+                    await self.start_response(cfg,wait_for_asr=True)
             elif t=='conversation.item.create':
                 item=copy.deepcopy(e['item']); item['id']=item.get('id') or uid('item'); item['status']='completed'
                 if item['id'] in self.asr_items or any(h['id']==item['id'] for h in self.history): raise ValueError('Duplicate item ID')
@@ -759,31 +777,37 @@ class Session:
         obj={'id':item,'type':'message','role':'user','status':'completed','content':[{'type':'input_audio','transcript':None}]}
         td=self.config['audio']['input'].get('turn_detection')
         self.asr_items[item]={'item':obj,'recognition':None,'transcription':copy.deepcopy(self.config['audio']['input'].get('transcription')) or {},
-                              'speech_epoch':self.speech_epoch,
+                              'speech_epoch':self.speech_epoch, 'finished':asyncio.Event(), 'explicit_response':False,
                               'notify_transcription':self.config['audio']['input'].get('transcription') is not None,
                               'legacy_interrupt':td is not None and 'speech_start_ms' in td and td.get('interrupt_response',True)}
         self.history.append({'id':item,'role':'user','content':None,'_pending_asr':True})
         await self.event('conversation.item.added',item=copy.deepcopy(obj),previous_item_id=previous)
     async def finish_transcription(self,item,text=None,error=None,discard=False):
         # Caller holds asr_lock. Claim the terminal state exactly once.
-        pending=self.asr_items.pop(item,None)
+        pending=self.asr_items.get(item)
         if pending is None: return False
-        obj=pending['item']; obj['content'][0]['transcript']=text if pending['notify_transcription'] else None
-        if text:
-            for entry in self.history:
-                if entry['id']==item:
-                    entry['content']=text; entry.pop('_pending_asr',None); break
-        else:
-            self.history=[h for h in self.history if h['id']!=item]
-        await self.event('conversation.item.done',item=obj)
-        if pending['notify_transcription']:
-            if error is None:
-                await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
+        # Keep the item visible to a concurrent response.create until its terminal
+        # notifications have been sent. All terminal writers hold asr_lock.
+        try:
+            obj=pending['item']; obj['content'][0]['transcript']=text if pending['notify_transcription'] else None
+            if text:
+                for entry in self.history:
+                    if entry['id']==item:
+                        entry['content']=text; entry.pop('_pending_asr',None); break
             else:
-                await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error=error)
-        elif error is not None and error.get('code')!='transcription_cancelled':
-            await self.response_error('Internal audio recognition failed')
-        if discard or not text: await self.event('conversation.item.deleted',item_id=item)
+                self.history=[h for h in self.history if h['id']!=item]
+            await self.event('conversation.item.done',item=obj)
+            if pending['notify_transcription']:
+                if error is None:
+                    await self.event('conversation.item.input_audio_transcription.completed',item_id=item,content_index=0,transcript=text)
+                else:
+                    await self.event('conversation.item.input_audio_transcription.failed',item_id=item,content_index=0,error=error)
+            elif error is not None and error.get('code')!='transcription_cancelled':
+                await self.response_error('Internal audio recognition failed')
+            if discard or not text: await self.event('conversation.item.deleted',item_id=item)
+        finally:
+            self.asr_items.pop(item,None)
+            pending['finished'].set()
         return True
     def upstream(self,model,ep):
         m=model_for(self.store,model,ep); b=next(b for b in self.store.backends() if b['id']==m['backend_id']); key=self.upstream_key(b)
@@ -835,14 +859,16 @@ class Session:
                 self.trace('STATE','empty_transcription_discarded',{'item_id':item})
                 return
             # Newer confirmed onset supersedes older auto-generation, not transcription.
-            if epoch!=self.speech_epoch: return
+            if pending['explicit_response'] or epoch!=self.speech_epoch: return
             self.turn+=1; turn=self.turn
         interrupt=legacy_interrupt
         self.trace('STATE','transcription_accepted',{'item_id':item,'transcript_chars':len(text),'interrupt':interrupt})
         try:
             if self.p['llm'] and interrupt:
-                await self.cancel('turn_detected')
-                self.pending_client_calls.clear()
+                async with self.transition:
+                    if self.closed or turn!=self.turn: return
+                    await self._cancel_locked('turn_detected')
+                    self.pending_client_calls.clear()
             if auto and self.p['llm'] and not self.pending_client_calls and any(h['id']==item for h in self.history):
                 await self.start_response(turn=turn,interrupt=interrupt)
         except asyncio.CancelledError: raise
@@ -880,6 +906,7 @@ class Session:
             await self.event('response.content_part.added',**common,part=copy.deepcopy(part))
         try:
             await self.event('response.created',response=copy.deepcopy(resp))
+            await self.wait_response_asr(rid)
             url,mid,h=self.upstream(self.p['llm'],'POST /v1/chat/completions'); messages=self.response_messages(cfg)
             if cfg.get('instructions'):messages.insert(0,{'role':'system','content':cfg['instructions']})
             body=llm_body(self.p,mid,messages); tools,choice=tool_settings(cfg)
@@ -1010,6 +1037,7 @@ class Session:
             finished.add(iid)
         try:
             await self.event('response.created',response=copy.deepcopy(resp))
+            await self.wait_response_asr(rid)
             url,mid,h=self.upstream(self.p['llm'],'POST /v1/chat/completions')
             tools,choice=self.validate_tools(cfg)
             unavailable=[]
