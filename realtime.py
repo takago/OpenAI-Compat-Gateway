@@ -483,7 +483,7 @@ class Session:
     def __init__(self, app, store, upstream_key, p, send, vad_factory=Silero):
         self.app=app; self.store=store; self.upstream_key=upstream_key; self.p=p; self.send=send; self.vad_factory=vad_factory
         self.vad=None; self.pending=bytearray(); self.buffer=bytearray(); self.active=False; self.voiced=0; self.quiet=0; self.clock=0; self.start=0; self.item=None
-        self.mcp_call_ids=set(); self.pending_client_calls=set(); self.mcp_authorize=lambda: True; self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
+        self.mcp_call_ids=set(); self.pending_client_calls=set(); self.mcp_authorize=lambda: True; self.stt_authorize=lambda model: False; self.task=None; self.asr_task=None; self.history=[]; self.voice_locked=False; self.response=None; self.lock=asyncio.Lock(); self.transition=asyncio.Lock(); self.closed=False; self.turn=0; self.finishing=False; self.debug=os.getenv("REALTIME_DEBUG", "").lower() in ("1","true","yes")
         self.asr_items={}; self.asr_jobs=set(); self.asr_lock=asyncio.Lock()
         self.independent={}; self.cancel_reason='client_cancelled'; self.active_response_id=None; self.audio_items={}; self.parent=None; self.conversation_id=uid('conv')
         self.config={'id':uid('sess'),'object':'realtime.session','type':'realtime' if p['llm'] else 'transcription','model':p['id'],'instructions':'','output_modalities':['audio'],'audio':{'input':{'format':{'type':'audio/pcm','rate':24000},'transcription':{'model':p['stt'],**({'language':p['stt_language']} if p.get('stt_language') else {})},'turn_detection':{'type':'server_vad','threshold':p['threshold'],'silence_duration_ms':p['silence_ms'],'prefix_padding_ms':p['prefix_ms'],'speech_start_ms':p.get('speech_start_ms',160),'create_response':bool(p['llm']),'interrupt_response':True}},'output':{'format':{'type':'audio/pcm','rate':24000},'voice':p['voice']}}}
@@ -600,6 +600,10 @@ class Session:
                     voice_body(self.store,{'voice':voice},self.p['tts'])
                     if new['output_modalities'] not in (['audio'],['text']): raise ValueError('Unsupported output_modalities')
                 tr=new['audio']['input'].get('transcription')
+                if tr is not None and not isinstance(tr,dict): raise ValueError('Invalid transcription settings')
+                if isinstance(tr,dict):
+                    tr.setdefault('model',self.p['stt'])
+                    self.validate_stt_model(tr['model'])
                 if isinstance(tr,dict) and 'language' in tr:
                     import re
                     lang=tr['language']
@@ -742,7 +746,7 @@ class Session:
         self.asr_task.add_done_callback(self.asr_jobs.discard)
     async def add_transcription(self,item,previous):
         obj={'id':item,'type':'message','role':'user','status':'completed','content':[{'type':'input_audio','transcript':None}]}
-        self.asr_items[item]={'item':obj,'recognition':None}
+        self.asr_items[item]={'item':obj,'recognition':None,'transcription':copy.deepcopy(self.config['audio']['input'].get('transcription')) or {}}
         self.history.append({'id':item,'role':'user','content':None,'_pending_asr':True})
         await self.event('conversation.item.added',item=copy.deepcopy(obj),previous_item_id=previous)
     async def finish_transcription(self,item,text=None,error=None,discard=False):
@@ -766,9 +770,17 @@ class Session:
     def upstream(self,model,ep):
         m=model_for(self.store,model,ep); b=next(b for b in self.store.backends() if b['id']==m['backend_id']); key=self.upstream_key(b)
         return b['url'],m['upstream_id'],{'Authorization':'Bearer '+key} if key else {}
-    async def recognize(self,raw):
-        url,mid,h=self.upstream(self.p['stt'],'POST /v1/audio/transcriptions'); data={'model':mid,'response_format':'json'}
-        tr=self.config['audio']['input'].get('transcription') or {}
+    def validate_stt_model(self,model):
+        if not isinstance(model,str) or not model or len(model)>256 or any(ord(c)<32 or ord(c)==127 for c in model):
+            raise ValueError('Invalid transcription model')
+        if model!=self.p['stt']:
+            if not self.stt_authorize(model): raise ValueError('Transcription model is not authorized')
+            model_for(self.store,model,'POST /v1/audio/transcriptions')
+        return model
+    async def recognize(self,raw,transcription=None):
+        tr=(self.config['audio']['input'].get('transcription') or {}) if transcription is None else transcription
+        model=self.validate_stt_model(tr.get('model',self.p['stt']))
+        url,mid,h=self.upstream(model,'POST /v1/audio/transcriptions'); data={'model':mid,'response_format':'json'}
         for k in ('language','prompt'):
             if tr.get(k):data[k]=tr[k]
         r=await self.app.state.client.post(url+'/audio/transcriptions',headers=h,data=data,files={'file':('speech.wav',wav_bytes(raw),'audio/wav')},timeout=120); await check_upstream(r, 'STT'); text=r.json()['text']
@@ -782,7 +794,7 @@ class Session:
             if item not in self.asr_items:
                 if asyncio.current_task() in self.asr_jobs: return
                 await self.add_transcription(item,self.history[-1]['id'] if self.history else None)
-            recognition=asyncio.create_task(self.recognize(raw))
+            recognition=asyncio.create_task(self.recognize(raw,self.asr_items[item]['transcription']))
             self.asr_items[item]['recognition']=recognition
         try:
             text=await recognition
@@ -1159,6 +1171,10 @@ def install_ws(app,store,upstream_key,admin_guard=None,*,passthrough_socket=None
             current=key if admin_check and secret is None else store.key_for(secret)
             return bool(current and store.allowed(current,CAP,name) and (not admin_check or admin_check()))
         s.mcp_authorize=mcp_authorize
+        def stt_authorize(model):
+            current=key if admin_check and secret is None else store.key_for(secret)
+            return bool(current and store.allowed(current,CAP,name) and store.allowed(current,CAP,model) and (not admin_check or admin_check()))
+        s.stt_authorize=stt_authorize
         try:
             await s.begin()
             while True:

@@ -99,7 +99,9 @@ In audio settings, select Realtime call mode and the OpenAI / OpenAI-compatible 
 | API key | Integration Key authorized for Realtime |
 | Voice model | `realtime-fast` (public Realtime profile ID) |
 | Voice | `sakura-calm` (public voice ID) |
-| Input transcription model | Published STT model used in the Realtime profile |
+| Input transcription model | Profile default or another authorized published STT model |
+
+`session.update` can select a published STT public ID using `session.audio.input.transcription.model`. The initial value is the profile default; omitting the field in an update preserves the current value. To restore the default, explicitly select its ID. Selecting an alternate STT requires its ID (or `*`) in the same Realtime API key's model allowlist; direct REST transcription permission is not required. Unavailable, unpublished, non-STT and unauthorized choices are rejected without changing the session. Committed audio retains its transcription model, language and prompt at commit time; alternate-model authorization is checked again at recognition time. As before, `transcription: null` does not disable the internal cascade STT and uses the default model.
 
 Use the virtual Realtime model ID, not the TTS model ID. The LLM must support function calling for Open WebUI's tool-based conversation flow. Configure the appropriate tool parser and automatic tool choice on vLLM where required. Voice calls have been verified with Open WebUI in the user's deployment; individual tool workflows and full event compatibility have not been exhaustively tested.
 

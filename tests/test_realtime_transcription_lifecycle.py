@@ -53,7 +53,7 @@ async def test_manual_commit_terminal_paths_and_recovery(result):
 async def test_delete_running_and_queued_asr_does_not_poison_queue():
     events=[]; s=session(events); s.config['audio']['input']['turn_detection']=None
     started=asyncio.Event(); calls=[]
-    async def recognize(raw):
+    async def recognize(raw,transcription=None):
         calls.append(raw)
         if len(calls)==1:
             started.set(); await asyncio.Event().wait()
@@ -75,7 +75,7 @@ async def test_delete_running_and_queued_asr_does_not_poison_queue():
 async def test_clear_only_uncommitted_and_preserve_commit_order():
     events=[]; s=session(events); s.config['audio']['input']['turn_detection']=None
     gate=asyncio.Event()
-    async def recognize(raw): await gate.wait(); return 'spoken'
+    async def recognize(raw,transcription=None): await gate.wait(); return 'spoken'
     s.recognize=recognize
     iid=await commit(s)
     await s.handle(text())
@@ -119,7 +119,7 @@ async def test_vad_response_control(auto):
 async def test_disconnect_cancels_running_and_queued_asr():
     events=[]; s=session(events); s.config['audio']['input']['turn_detection']=None
     started=asyncio.Event(); stopped=asyncio.Event()
-    async def recognize(raw):
+    async def recognize(raw,transcription=None):
         started.set()
         try: await asyncio.Event().wait()
         finally: stopped.set()
@@ -132,7 +132,7 @@ async def test_disconnect_cancels_running_and_queued_asr():
 @pytest.mark.asyncio
 async def test_response_scheduling_failure_not_asr_failure():
     events=[]; s=session(events)
-    async def recognize(raw): return 'spoken'
+    async def recognize(raw,transcription=None): return 'spoken'
     async def fail(*a,**kw): raise RuntimeError('simulated')
     s.recognize=recognize; s.start_response=fail
     s.buffer.extend(PCM); await s.commit(True); iid=next(reversed(s.asr_items)); await s.asr_task
@@ -146,7 +146,7 @@ async def test_vad_empty_never_starts_response_or_interrupts():
     class Vad:
         def probability(self,frame): return .9 if frame[0] else .1
     s.vad_factory=Vad
-    async def recognize(raw): return ''
+    async def recognize(raw,transcription=None): return ''
     s.recognize=recognize
     async def respond(cfg): await asyncio.Event().wait()
     s.respond=respond
@@ -164,7 +164,7 @@ async def test_explicit_response_waits_for_manual_asr():
         requests.append(json.loads(req.content)); return stream({'content':'answer'})
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         s=session(events,client); s.config['audio']['input']['turn_detection']=None
-        async def recognize(raw): await gate.wait(); return 'spoken'
+        async def recognize(raw,transcription=None): await gate.wait(); return 'spoken'
         s.recognize=recognize
         await commit(s)
         request=asyncio.create_task(s.handle({'type':'response.create'})); await asyncio.sleep(0)

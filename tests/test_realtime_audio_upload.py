@@ -45,7 +45,7 @@ async def test_upload_then_question_and_delete():
 @pytest.mark.asyncio
 async def test_audio_independent_of_vision_and_mixed_order():
     events=[];s=session(events,profile={**P,'vision_enabled':False})
-    async def recognize(raw): return 'speech'
+    async def recognize(raw,transcription=None): return 'speech'
     s.recognize=recognize;await s.handle(audio());check_audio(chat_messages(s.history)[0]['content'][0])
     s=session([],profile=P.copy());s.recognize=recognize;e=audio();e['item']['content'].insert(0,{'type':'input_text','text':'before '});e['item']['content'].append({'type':'input_image','image_url':PNG});await s.handle(e)
     assert [p['type'] for p in s.history[0]['content']]==['text','input_audio','image_url']
@@ -64,7 +64,7 @@ async def test_disabled_audio():
 @pytest.mark.asyncio
 async def test_no_stt_even_if_enabled():
     events=[];s=session(events)
-    async def recognize(raw): raise AssertionError('STT must not be called')
+    async def recognize(raw,transcription=None): raise AssertionError('STT must not be called')
     s.recognize=recognize;await s.handle(audio());assert events[-1]['type']=='conversation.item.done' and s.task is None
 
 @pytest.mark.asyncio

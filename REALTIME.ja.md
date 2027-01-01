@@ -42,6 +42,8 @@ sudo systemctl restart openai-compat-gateway
 
 APIキーの「WS /v1/realtime」を有効にし，利用する公開RealtimeモデルIDを許可します．仮想モデルへのアクセス許可によって，管理者が構成したSTT・LLM・TTSをそのセッションから呼び出せます．個々のバックエンドへの直接アクセス権を追加する必要はありません．既存の全モデル・全エンドポイント許可キーは新しい仮想モデルにもアクセスできます．
 
+`session.update` の `session.audio.input.transcription.model` で別の公開STTモデルIDを選択できます．初期値はプロファイルのSTTです．省略した更新では現在値を維持し，既定モデルに戻すにはプロファイルのSTT IDを明示します．別のSTTには同じAPIキーのモデル許可一覧（または `*`）にそのIDが必要です．Realtimeの内部呼出しなのでREST文字起こし権限は不要です．未公開・無効・非STT・未許可モデルは拒否し，セッション設定を変更しません．コミット済み音声のモデル・言語・promptはコミット時の設定を維持し，認識実行時にも別STTの権限を確認します．`transcription: null` は従来どおり内部STTを無効化せず既定STTで処理します．
+
 ## WebSocket 接続
 
 `wss://<host>/v1/realtime?model=realtime-fast`，`Authorization: Bearer <統合キー>` を使用します．TLSリバースプロキシでWebSocket Upgradeが通るようにしてください．通常のHTTP用パススルーキーはこの新規WebSocket APIの対象外です．
@@ -181,7 +183,7 @@ Open WebUIの音声設定で通話モードをリアルタイム，プロバイ�
 | APIキー | Realtimeを許可した統合キー |
 | 音声モデル | `realtime-fast`（公開RealtimeモデルID） |
 | ボイス | `sakura-calm`（公開音声ID） |
-| 入力音声の文字起こしモデル | Realtimeに登録した公開STTモデルID |
+| 入力音声の文字起こしモデル | Realtime既定STTまたは利用を許可された公開STTモデルID |
 
 音声モデル欄にはTTSモデルIDではなくRealtimeモデルIDを指定します．内部LLMがFunction Callingに対応している必要があります．vLLMでは使用モデルに対応するツールパーサーと自動ツール選択の設定を確認してください．
 

@@ -170,7 +170,7 @@ async def test_vad_auto_response_does_not_cancel_independent():
         return stream({'content':'normal'})
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         s=session(events,client)
-        async def recognize(raw):return 'spoken'
+        async def recognize(raw,transcription=None):return 'spoken'
         s.recognize=recognize
         await s.handle(create(conversation='none',instructions='background',input=[])); rid=next(iter(s.independent))
         await s.transcribe(b'\0\0'*2400,'spoken',True); await s.task
